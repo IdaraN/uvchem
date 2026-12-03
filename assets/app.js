@@ -108,7 +108,7 @@ function cloudConnect(host, user, pass, remember) {
       if (remember) LS.set("pass", pass); else { LS.del("pass"); SS.set("pass", pass); }
       signedIn(true);
     }
-    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/log`], { qos: 0 });
+    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/fill`, `${P}/+/log`], { qos: 0 });
     setLink("Cloud connected", true);
     sendLive();
   });
@@ -174,6 +174,7 @@ function onMessage(topic, buf, packet) {
   else if (leaf === "wifi") { try { d.wifi = JSON.parse(s); } catch {} }
   else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
   else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} updatePresence(d); return; }
+  else if (leaf === "fill") { try { addFill(d, JSON.parse(s).s); } catch {} return; }
   else if (leaf === "log") { addLog(d, s); }
   updatePresence(d);
   if (!current && (d.online || d.checking)) select(d.id);
@@ -190,9 +191,34 @@ function addBatch(d, rows) {
   if (d.tOff == null || Math.abs(off - d.tOff) > 60000) d.tOff = off;        // first batch, or the board restarted
   else if (off < d.tOff) d.tOff = off;                                       // a faster path: trust it
   else d.tOff += Math.min(off - d.tOff, 2);                                  // drift: at most 2 ms per batch
+  // a hole since the previous batch (link stalled or reconnected): ask the board for the missing samples
+  const first = rows[0][0];
+  if (d.lastMs != null && first - d.lastMs > 600 && first - d.lastMs < 600000) requestFill(d, d.lastMs, first);
   for (const [ms, pA, r] of rows) pushSample(d, ms + d.tOff, pA, r);
+  d.lastMs = last;
   d.state.pA = rows[rows.length - 1][1]; d.state.r = rows[rows.length - 1][2];
   if (d.id === current) scheduleRender();
+}
+// The board keeps its last 10 minutes of samples; "fill <from> <to>" (board milliseconds) sends a hole's samples
+// back on the topic "fill", and they are merged into the chart where they belong.
+function requestFill(d, from, to) {
+  if (transport !== "cloud" || !client || !client.connected || paused) return;
+  from = Math.max(from, to - 150000);                     // the board sends at most 2.5 min per request
+  if (d.fillUntil && Date.now() < d.fillUntil) { d.fillQueue = [from, to]; return; }   // one request at a time
+  d.fillUntil = Date.now() + 8000;
+  client.publish(`${P}/${d.id}/cmd`, `fill ${from} ${to}`, { qos: 0 });
+}
+function addFill(d, rows) {
+  if (!Array.isArray(rows) || !rows.length || d.tOff == null || paused) return;
+  const add = rows.map(([ms, pA, r]) => [ms + d.tOff, pA, r]);
+  const out = [], a = d.samples; let i = 0, j = 0;
+  while (i < a.length || j < add.length) {              // merge two time-sorted lists, dropping duplicates
+    const next = j >= add.length || (i < a.length && a[i][0] <= add[j][0]) ? a[i++] : add[j++];
+    if (!out.length || next[0] - out[out.length - 1][0] > 20) out.push(next);
+  }
+  d.samples = out.length > MAX_POINTS ? out.slice(out.length - MAX_POINTS) : out;
+  d.fillUntil = Date.now() + 400;                          // more pieces may follow; then allow the next request
+  if (d.fillQueue) { const q = d.fillQueue; d.fillQueue = null; setTimeout(() => requestFill(d, q[0], q[1]), 1500); }
 }
 function pushSample(d, t, pA, r) {
   if (paused && d.id === current) return;
@@ -579,9 +605,8 @@ function niceTicks(lo, hi, n = 5) {
 function setupCanvas(cv) {
   // the CSS height is fixed once from the HTML height attribute; the backing store is then scaled by the
   // pixel ratio (reading the attribute again would read back the scaled size and grow the chart every frame)
-  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");
-  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.dataset.h;
-  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.height = h + "px"; }
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;   // size comes from the CSS
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
   return { g, w, h };
 }
@@ -600,8 +625,18 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
   g.font = font; g.fillStyle = css("--ink-3");
   if (lo === Infinity) { g.textAlign = "center"; g.fillText("No data in this window yet", L + pw / 2, T + ph / 2); return null; }
   const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.02 || 1e-15; lo -= pad; hi += pad;
+  // Keep the scale steady: widen it at once when the trace needs more room, but narrow it only after the
+  // trace has used less than 40 % of it for 3 s. Otherwise the axis jumps with every bit of noise.
+  const keep = cv._yr, now = performance.now();
+  if (keep && keep.unit === unit && keep.x === x1 - x0 && lo >= keep.lo && hi <= keep.hi) {
+    if (hi - lo > 0.4 * (keep.hi - keep.lo)) { keep.since = 0; lo = keep.lo; hi = keep.hi; }
+    else if (!keep.since) { keep.since = now; lo = keep.lo; hi = keep.hi; }
+    else if (now - keep.since < 3000) { lo = keep.lo; hi = keep.hi; }
+    else cv._yr = null;
+  }
   const { ticks, step } = niceTicks(lo, hi, Math.max(3, Math.round(ph / 55)));
   lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
+  if (!cv._yr || cv._yr.lo !== lo || cv._yr.hi !== hi) cv._yr = { lo, hi, unit, x: x1 - x0, since: cv._yr ? cv._yr.since : 0 };
   const X = t => L + (t - x0) / (x1 - x0) * pw, Y = v => T + (1 - (v - lo) / (hi - lo)) * ph;
   // grid + y labels
   g.strokeStyle = css("--line"); g.lineWidth = 1; g.textAlign = "right"; g.textBaseline = "middle";
