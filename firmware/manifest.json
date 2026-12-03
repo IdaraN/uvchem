@@ -1,8 +1,8 @@
 {
-  "version": "10.2.0",
-  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.2.0.bin",
-  "sha256": "9befe1f0fd63a3c13caafb364b86ef0686ccafedafd992f13a4d98f17f666bb7",
-  "size": 1543248,
-  "notes": "Fills chart gaps from the board's 10-minute memory; stable device name; stronger Wi-Fi",
+  "version": "10.2.2",
+  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.2.2.bin",
+  "sha256": "d81b1f6d369f8fea32806d39b31ccea86ea6eb038a5fe6a8436b800d1b2985be",
+  "size": 1543488,
+  "notes": "Resistance to ThingSpeak field 7; faster control updates on the website",
   "base_url": "https://IdaraN.github.io/uvchem/firmware/"
 }
