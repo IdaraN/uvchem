@@ -127,32 +127,56 @@ function cloudConnect(host, user, pass, remember) {
 }
 function setLink(text, ok) { const l = $("#linkState"); l.textContent = text; l.classList.toggle("ok", ok); }
 
-function onMessage(topic, buf) {
+// ---- presence --------------------------------------------------------------------------------------
+// Two facts decide "online":
+//   1. the broker's own flag (topic online: "1" when the board connects, "0" = its last will, published by
+//      the broker when the board vanishes ~22 s after a power cut or crash);
+//   2. something FRESH heard from it. Retained messages are the broker's stored copies, possibly from hours
+//      ago, so they never count as a sign of life.
+// The selected instrument is being pinged, so it talks every few seconds: 20 s of silence = offline.
+// Others only report once a minute: 150 s.
+const pageStart = Date.now();
+function presence(d) {
+  if (transport !== "cloud") return d.online ? "online" : "offline";
+  if (!d.brokerOnline) return "offline";
+  const now = Date.now(), watched = d.id === current && d.pingedAt && now - d.pingedAt > 8000;
+  if (!d.lastLive) return now - Math.max(pageStart, d.pingedAt || 0) < (d.id === current ? 20000 : 150000) ? "checking" : "offline";
+  return now - d.lastLive < (watched ? 20000 : 150000) ? "online" : "offline";
+}
+function updatePresence(d) {
+  const p = presence(d), was = d.online;
+  d.online = p === "online"; d.checking = p === "checking";
+  if (was && !d.online && !d.checking) addLog(d, d.brokerOnline ? "— no data from the instrument for 20 s: shown as OFFLINE (Wi-Fi or power?)"
+                                                               : "— instrument went OFFLINE: the broker lost its connection (Wi-Fi, power or a restart)");
+  if (!was && d.online && d.everOnline) addLog(d, "— instrument back online");
+  if (d.online) d.everOnline = true;
+}
+
+function onMessage(topic, buf, packet) {
   lastMsgAt = Date.now();
   const parts = topic.split("/");
   if (parts.length !== 3 || parts[0] !== P) return;
   const d = dev(parts[1]), leaf = parts[2], s = buf.toString();
-  d.seen = Date.now();
-  if (leaf === "online") {
-    const on = s === "1";
-    if (d.online && !on) addLog(d, "— instrument went OFFLINE: its connection to the broker dropped (Wi-Fi, power or a restart)");
-    if (!d.online && on && d.everSeen) addLog(d, "— instrument back online");
-    d.online = on; d.everSeen = true;
-  }
+  const stored = !!(packet && packet.retain);        // a copy kept by the broker, not proof the board is alive
+  if (!stored) { d.lastLive = Date.now(); d.seen = d.lastLive; }
+  else if (!d.seen) d.seen = 0;
+  if (leaf === "online") d.brokerOnline = s === "1";
   else if (leaf === "state") {
     try {
       const st = JSON.parse(s), prev = d.state;
-      if (prev && prev.up != null && st.up != null && st.up + 5 < prev.up)
+      if (!stored && prev && prev.up != null && st.up != null && st.up + 5 < prev.up)
         addLog(d, `— instrument RESTARTED (reason: ${st.rr || "unknown"}) after ${uptime(prev.up)}`);
-      if (prev && prev.wdrop != null && st.wdrop > prev.wdrop) addLog(d, `— instrument lost Wi-Fi (${st.wdrop}× since power-up)`);
-      d.state = st; d.online = true; d.everSeen = true;
+      if (!stored && prev && prev.wdrop != null && st.wdrop > prev.wdrop) addLog(d, `— instrument lost Wi-Fi (${st.wdrop}× since power-up)`);
+      d.state = st;
+      if (stored && st.up != null) d.storedAge = st.up;      // only for display: how long it had run when last heard
     } catch {}
   }
   else if (leaf === "wifi") { try { d.wifi = JSON.parse(s); } catch {} }
   else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
-  else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} return; }
+  else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} updatePresence(d); return; }
   else if (leaf === "log") { addLog(d, s); }
-  if (!current && d.online) select(d.id);
+  updatePresence(d);
+  if (!current && (d.online || d.checking)) select(d.id);
   scheduleRender();
 }
 function addBatch(d, rows) {
@@ -179,7 +203,10 @@ function pushSample(d, t, pA, r) {
 // tell the selected instrument someone is watching, so it streams every sample (it stops 60 s after the last ping)
 function sendLive() {
   clearTimeout(liveTimer);
-  if (transport === "cloud" && client && client.connected && current && !document.hidden) client.publish(`${P}/${current}/live`, "1");
+  if (transport === "cloud" && client && client.connected && current && !document.hidden) {
+    const d = dev(current); if (!d.pingedAt || Date.now() - d.lastPing > 30000) d.pingedAt = Date.now();
+    d.lastPing = Date.now(); client.publish(`${P}/${current}/live`, "1");
+  }
   liveTimer = setTimeout(sendLive, 20000);
 }
 // Link watchdog. A laptop waking from sleep or a Wi-Fi change can leave the WebSocket open but dead for up to
@@ -386,12 +413,12 @@ function render() {
     if (s.up != null && d.online) meta.push(`running ${uptime(s.up)}`);
     if (d.online && (s.wdrop || s.mdrop)) meta.push(`link dropped ${(s.wdrop || 0) + (s.mdrop || 0)}× since start`);
     if (d.online && s.rr && /BROWN|CRASH|WATCHDOG/.test(s.rr)) meta.push(`last restart: ${s.rr.toLowerCase()}`);
-    if (!d.online && d.seen) meta.push(`last heard ${ago(d.seen)}`);
+    if (!d.online && !d.checking && d.seen) meta.push(`last heard ${ago(d.seen)}`);
   }
   $("#devMeta").textContent = meta.join(", ");
   const flags = [];
   if (d) {
-    flags.push(d.online ? `<span class="flag ok"><span class="dot on"></span>Online</span>` : `<span class="flag bad">Offline</span>`);
+    flags.push(d.online ? `<span class="flag ok"><span class="dot on"></span>Online</span>` : d.checking ? `<span class="flag">Checking…</span>` : `<span class="flag bad">Offline</span>`);
     if (transport === "cloud" && s.ssid) flags.push(`<span class="flag">${esc(s.ssid)}${s.rssi != null ? `, ${s.rssi} dBm` : ""}</span>`);
     if (transport === "ble") flags.push(`<span class="flag">Bluetooth</span>`);
     if (transport === "usb") flags.push(`<span class="flag">USB</span>`);
@@ -414,7 +441,7 @@ function renderDevices() {
   const ul = $("#deviceList");
   const list = [...devices.values()].filter(d => d.id !== "local" || transport !== "cloud").sort((a, b) => (b.online - a.online) || a.id.localeCompare(b.id));
   $("#deviceEmpty").hidden = list.length > 0;
-  const val = d => d.online ? (d.state.pA != null ? minus(siStr(d.state.pA * 1e-12, "A", 4)) : "online") : "offline";
+  const val = d => d.online ? (d.state.pA != null ? minus(siStr(d.state.pA * 1e-12, "A", 4)) : "online") : d.checking ? "checking…" : "offline";
   setHTML(ul, list.map(d => `<li><button type="button" data-dev="${esc(d.id)}" aria-pressed="${d.id === current}">
       <span class="dot${d.online ? " on" : ""}"></span><span class="d-name">${esc(d.name || d.id)}</span><span class="d-val"></span></button></li>`).join(""));
   $$(".d-val", ul).forEach((el, i) => { const v = val(list[i]); if (el.textContent !== v) el.textContent = v; });
@@ -430,7 +457,7 @@ function renderLive(d, s) {
     $("#rdValue").textContent = minus(v); $("#rdUnit").textContent = u;
   } else { $("#rdValue").textContent = "—"; $("#rdUnit").textContent = ""; }
   el.classList.toggle("stale", !d || !d.online);
-  let sub = !d ? "Pick an instrument on the left." : !d.online ? "Instrument offline. The last reading is shown."
+  let sub = !d ? "Pick an instrument on the left." : d.checking ? "Checking whether the instrument is on…" : !d.online ? "Instrument offline. The last reading it sent is shown."
     : s.zero ? "Zeroing: the input relay is open." : s.acq === 0 ? "Acquisition is stopped (a1 to restart)."
     : transport === "cloud" && !d.samples.length ? "Waiting for the live stream (starts within a few seconds)." : "Sensor current, filtered.";
   $("#rdSub").textContent = sub;
@@ -536,9 +563,9 @@ function renderFirmware(d, s) {
 function uptime(s) { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; }
 function ago(t) { const s = Math.round((Date.now() - t) / 1000); return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : new Date(t).toLocaleString(); }
 setInterval(() => {                                   // an instrument that stops talking is shown offline
-  for (const d of devices.values()) if (d.online && transport === "cloud" && d.seen && Date.now() - d.seen > 150000) { d.online = false; addLog(d, "— no message from the instrument for 150 s: shown as offline"); }   // unwatched boards report every 60 s
+  for (const d of devices.values()) updatePresence(d);
   scheduleRender();
-}, 5000);
+}, 2000);
 
 // ===================================================================== charts
 function niceTicks(lo, hi, n = 5) {
