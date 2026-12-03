@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/style.css?v=20261202f">
+<link rel="stylesheet" href="assets/style.css?v=20261203a">
 </head>
 <body>
 
@@ -78,7 +78,7 @@
 
     <div class="rail-foot">
       <span id="linkState" class="link-state">Connecting</span>
-      <span class="site-ver" title="Website version">site 20261202f</span>
+      <span class="site-ver" title="Website version">site 20261203a</span>
       <button class="btn btn-quiet" id="signOut" type="button">Sign out</button>
     </div>
   </aside>
@@ -111,6 +111,7 @@
         <div><dt>Averaging</dt><dd id="fAvg">—</dd></div>
       </dl>
 
+      <p class="idle-note" id="idleNote" hidden>The instrument is idle. <a href="#control">Start a measurement</a> to see readings.</p>
       <div class="chart-block">
         <div class="chart-bar">
           <div class="seg" role="group" aria-label="Plot">
@@ -172,6 +173,31 @@
     <!-- ---------- control ---------- -->
     <section class="view" data-view="control" aria-label="Control" hidden>
       <div class="ctl-grid">
+        <section class="ctl ctl-wide ctl-sess">
+          <h2>Measurement</h2>
+          <p class="ctl-state" id="cSessState">—</p>
+          <form class="form form-inline" id="sessForm">
+            <label class="field"><span>Length</span>
+              <select id="sessLen">
+                <option value="30">30 min</option>
+                <option value="60" selected>1 h</option>
+                <option value="90">1 h 30 min</option>
+                <option value="120">2 h</option>
+                <option value="180">3 h</option>
+                <option value="240">4 h</option>
+                <option value="300">5 h</option>
+                <option value="custom">Other length</option>
+                <option value="0">Until I stop it</option>
+              </select>
+            </label>
+            <label class="field field-num" id="sessCustomWrap" hidden><span>Minutes (1–600)</span><input id="sessCustom" type="number" min="1" max="600" step="1"></label>
+            <label class="check"><input type="checkbox" id="sessZero" checked> Zero all ranges first (about 30 s)</label>
+            <button class="btn btn-primary" type="submit" id="sessStartBtn">Start measurement</button>
+            <button class="btn" type="button" id="sessStopBtn" data-cmd="stop" data-confirm="Stop the measurement? The instrument goes idle: no readings, no history uploads, UV LED off.">Stop</button>
+          </form>
+          <p class="hint">Between measurements the instrument idles to save power. It stays online, so you can start the next measurement from here.</p>
+        </section>
+
         <section class="ctl">
           <h2>Sensor bias</h2>
           <p class="ctl-state" id="cBiasState">—</p>
@@ -247,7 +273,7 @@
           <h2>Instrument</h2>
           <div class="row">
             <button class="btn" type="button" data-cmd="s">Print status</button>
-            <button class="btn" type="button" data-cmd="reboot" data-confirm="Restart the instrument? Measurements stop for about 10 s, then a zero runs.">Restart</button>
+            <button class="btn" type="button" data-cmd="reboot" data-confirm="Restart the instrument? It is offline for about 10 s. A running measurement carries on afterwards, starting with a zero.">Restart</button>
           </div>
         </section>
       </div>
@@ -344,8 +370,8 @@
   </symbol>
 </svg>
 
-<script src="config.js?v=20261202f"></script>
+<script src="config.js?v=20261203a"></script>
 <script src="vendor/mqtt.min.js"></script>
-<script src="assets/app.js?v=20261202f"></script>
+<script src="assets/app.js?v=20261203a"></script>
 </body>
 </html>
