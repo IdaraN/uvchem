@@ -175,7 +175,7 @@ function onMessage(topic, buf, packet) {
   else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
   else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} updatePresence(d); return; }
   else if (leaf === "fill") { try { addFill(d, JSON.parse(s).s); } catch {} return; }
-  else if (leaf === "log") { addLog(d, s); }
+  else if (leaf === "log") { addLog(d, s); if (!stored) parseStatusLine(d, s); }
   updatePresence(d);
   if (!current && (d.online || d.checking)) select(d.id);
   scheduleRender();
@@ -362,9 +362,15 @@ function startLocal(kind, name) {
 }
 // local links only carry "# ..." text, so rebuild the state the cloud link would have sent
 function localLine(line) {
-  const d = dev("local"), s = d.state; let m;
+  const d = dev("local");
   addLog(d, line);
-  if ((m = line.match(/^# AUX Va=(\S+) VREF=(\S+) bias=(\S+).*?(?:target=(\S+))?/))) {
+  parseStatusLine(d, line);
+}
+// The board's "# ..." lines arrive the moment something changes (the same lines the Serial Monitor shows), while
+// the full state message comes every few seconds. Reading the lines updates the page straight away.
+function parseStatusLine(d, line) {
+  const s = d.state; let m;
+  if ((m = line.match(/^# AUX Va=(\S+) VREF=(\S+) bias=(\S+)(?:.*\btarget=(\S+))?/))) {
     s.va = parseFloat(m[1]); s.vref = parseFloat(m[2]); s.bias = parseFloat(m[3]); if (m[4]) s.tgt = parseFloat(m[4]);
     for (const k of ["va", "vref", "bias"]) if (isNaN(s[k])) s[k] = null;
     s.dac = m[4] ? 1 : s.dac;
@@ -624,19 +630,26 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
   const font = `12px ${css("--font")}`;
   g.font = font; g.fillStyle = css("--ink-3");
   if (lo === Infinity) { g.textAlign = "center"; g.fillText("No data in this window yet", L + pw / 2, T + ph / 2); return null; }
-  const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.02 || 1e-15; lo -= pad; hi += pad;
-  // Keep the scale steady: widen it at once when the trace needs more room, but narrow it only after the
-  // trace has used less than 40 % of it for 3 s. Otherwise the axis jumps with every bit of noise.
-  const keep = cv._yr, now = performance.now();
-  if (keep && keep.unit === unit && keep.x === x1 - x0 && lo >= keep.lo && hi <= keep.hi) {
-    if (hi - lo > 0.4 * (keep.hi - keep.lo)) { keep.since = 0; lo = keep.lo; hi = keep.hi; }
-    else if (!keep.since) { keep.since = now; lo = keep.lo; hi = keep.hi; }
-    else if (now - keep.since < 3000) { lo = keep.lo; hi = keep.hi; }
-    else cv._yr = null;
+  // ---- vertical scale ----
+  // Modes (chart bar): "auto" follows the trace, "zero" also keeps 0 in view, "lock" freezes the scale.
+  // Auto never zooms in further than 4 % of the reading (5 fA minimum for current), so flat noise is not blown
+  // up to fill the chart; it widens at once when the trace leaves the scale and narrows only after the trace
+  // has used less than 30 % of the height for 2 s.
+  const mode = cv._mode || "auto";
+  let dlo = lo, dhi = hi;
+  if (mode === "zero") { dlo = Math.min(dlo, 0); dhi = Math.max(dhi, 0); }
+  const mid = (dlo + dhi) / 2, minSpan = Math.max(Math.abs(mid) * 0.04, unit === "A" ? 5e-15 : 1e-6);
+  if (dhi - dlo < minSpan) { dlo = mid - minSpan / 2; dhi = mid + minSpan / 2; }
+  const k = cv._yr, now = performance.now(), span = x1 - x0;
+  let use = null;
+  if (k && k.unit === unit && mode === "lock") use = k;
+  else if (k && k.unit === unit && k.x === span && k.mode === mode && dlo >= k.lo && dhi <= k.hi) {
+    if (dhi - dlo >= 0.3 * (k.hi - k.lo)) { k.since = 0; use = k; }
+    else { if (!k.since) k.since = now; if (now - k.since < 2000) use = k; }
   }
+  if (!use) { const pad = (dhi - dlo) * 0.1; use = cv._yr = { lo: dlo - pad, hi: dhi + pad, unit, x: span, mode, since: 0 }; }
+  lo = use.lo; hi = use.hi;
   const { ticks, step } = niceTicks(lo, hi, Math.max(3, Math.round(ph / 55)));
-  lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
-  if (!cv._yr || cv._yr.lo !== lo || cv._yr.hi !== hi) cv._yr = { lo, hi, unit, x: x1 - x0, since: cv._yr ? cv._yr.since : 0 };
   const X = t => L + (t - x0) / (x1 - x0) * pw, Y = v => T + (1 - (v - lo) / (hi - lo)) * ph;
   // grid + y labels
   g.strokeStyle = css("--line"); g.lineWidth = 1; g.textAlign = "right"; g.textBaseline = "middle";
@@ -732,13 +745,22 @@ async function loadHistory() {
   note.textContent = "Loading…";
   try {
     const u = new URL(`https://api.thingspeak.com/channels/${encodeURIComponent(ch)}/feeds.json`);
-    u.searchParams.set("days", histDays); u.searchParams.set("results", 8000); if (key) u.searchParams.set("api_key", key);
+    u.searchParams.set("days", histDays); u.searchParams.set("results", 8000); u.searchParams.set("status", "true"); if (key) u.searchParams.set("api_key", key);
     const r = await fetch(u); if (!r.ok) throw new Error(r.status === 400 || r.status === 401 ? "the channel is private: add its Read API key" : `ThingSpeak answered ${r.status}`);
     const j = await r.json();
-    const rows = (j.feeds || []).map(f => ({ t: Date.parse(f.created_at), mean: +f.field1, sd: +f.field2, min: +f.field3, max: +f.field4,
-      range: f.field5 != null ? +f.field5 : null, va: num(f.field6), vref: num(f.field7), bias: num(f.field8) })).filter(x => isFinite(x.mean));
+    // field 7 is the sensor resistance (ohms) since firmware 10.2.1; older uploads had VREF there (~2.5 V),
+    // so for those rows the resistance is worked out from the bias (field 8) and the mean current.
+    const rows = (j.feeds || []).map(f => {
+      const f7 = num(f.field7), bias = num(f.field8), mean = +f.field1;
+      const newer = f7 != null && f7 >= 10;
+      const m = /VREF ([\d.]+)/.exec(f.status || "");
+      return { t: Date.parse(f.created_at), mean, sd: +f.field2, min: +f.field3, max: +f.field4,
+        range: f.field5 != null ? +f.field5 : null, va: num(f.field6), bias,
+        vref: newer ? (m ? +m[1] : null) : f7,
+        res: newer ? f7 : resistance(bias, mean) };
+    }).filter(x => isFinite(x.mean));
     hist = { rows, name: j.channel && j.channel.name };
-    note.textContent = rows.length ? `${rows.length.toLocaleString()} summaries from ${j.channel && j.channel.name ? `“${j.channel.name}”` : "the channel"}. Line: mean current. Shaded: minimum to maximum in each period.`
+    note.textContent = rows.length ? `${rows.length.toLocaleString()} summaries from ${j.channel && j.channel.name ? `“${j.channel.name}”` : "the channel"}. Current: mean, shaded from minimum to maximum. Resistance: bias ÷ mean current.`
       : "No uploads in this period. Check that the instrument has a ThingSpeak write key (tskey).";
   } catch (e) { hist = null; note.textContent = "Could not load the history: " + e.message + "."; }
   drawHist();
@@ -754,12 +776,16 @@ function clockTicks(x0, x1) {
   }
   return out;
 }
+let histPlot = "i";
 function drawHist() {
   const cv = $("#histChart"); if (!cv || $('.view[data-view="history"]').hidden) return;
   const x1 = Date.now(), x0 = x1 - histDays * 864e5;
   const rows = hist ? hist.rows : [];
-  plot(cv, [{ pts: rows.map(r => [r.t, r.mean * 1e-12]), band: rows.map(r => [r.t, r.min * 1e-12, r.max * 1e-12]),
-    color: css("--uv"), bandColor: "rgba(74,47,208,.14)", gap: 10 * 60e3 }], x0, x1, "A", clockTicks,
+  const series = histPlot === "i"
+    ? [{ pts: rows.map(r => [r.t, r.mean * 1e-12]), band: rows.map(r => [r.t, r.min * 1e-12, r.max * 1e-12]),
+         color: css("--uv"), bandColor: "rgba(74,47,208,.14)", gap: 10 * 60e3 }]
+    : [{ pts: rows.map(r => [r.t, r.res]), color: css("--uv"), gap: 10 * 60e3 }];
+  plot(cv, series, x0, x1, histPlot === "i" ? "A" : "Ω", clockTicks,
     histHover && { x: histHover, fmt: t => new Date(t).toLocaleString([], { hour12: false }) });
 }
 
@@ -828,21 +854,30 @@ document.addEventListener("click", async e => {             // any button with d
   if (await send(b.dataset.cmd)) toast(`Sent: ${b.dataset.cmd}`, 1800);
 });
 
-$$("[data-plot]").forEach(b => b.addEventListener("click", () => { plotMode = b.dataset.plot; $$("[data-plot]").forEach(x => x.classList.toggle("seg-on", x === b)); drawLive(); }));
+$$("[data-plot]").forEach(b => b.addEventListener("click", () => { plotMode = b.dataset.plot; $("#liveChart")._yr = null; $$("[data-plot]").forEach(x => x.classList.toggle("seg-on", x === b)); drawLive(); }));
 $$("[data-win]").forEach(b => b.addEventListener("click", () => { winS = +b.dataset.win; $$("[data-win]").forEach(x => x.classList.toggle("seg-on", x === b)); drawLive(); }));
+$$("[data-scale]").forEach(b => b.addEventListener("click", () => {
+  const cv = $("#liveChart"); cv._mode = b.dataset.scale; if (cv._mode !== "lock") cv._yr = null;
+  $$("[data-scale]").forEach(x => x.classList.toggle("seg-on", x === b)); drawLive();
+}));
+$("#liveChart").addEventListener("dblclick", () => { const cv = $("#liveChart"); cv._mode = "auto"; cv._yr = null;
+  $$("[data-scale]").forEach(x => x.classList.toggle("seg-on", x.dataset.scale === "auto")); drawLive(); });
 $("#chartPause").addEventListener("click", e => { paused = !paused; e.target.textContent = paused ? "Resume" : "Pause"; scheduleRender(); drawLive(); });
 $("#chartClear").addEventListener("click", () => { const d = current && devices.get(current); if (d) d.samples = []; drawLive(); scheduleRender(); });
 $("#chartCsv").addEventListener("click", () => {
   const d = current && devices.get(current); if (!d || !d.samples.length) { toast("No samples to save yet."); return; }
-  download(`${d.id}-live-${stamp()}.csv`, "time_iso,current_pA,range\n" + d.samples.map(p => `${new Date(p[0]).toISOString()},${p[1]},${p[2]}`).join("\n"));
+  const b = d.state.bias;      // the bias is reported every few seconds; each sample uses the latest value
+  download(`${d.id}-live-${stamp()}.csv`, `time_iso,current_pA,range,resistance_ohm,bias_V\n` +
+    d.samples.map(p => { const R = resistance(b, p[1]); return `${new Date(p[0]).toISOString()},${p[1]},${p[2]},${R == null ? "" : R.toPrecision(6)},${b ?? ""}`; }).join("\n"));
 });
 
+$$("[data-hplot]").forEach(b => b.addEventListener("click", () => { histPlot = b.dataset.hplot; $$("[data-hplot]").forEach(x => x.classList.toggle("seg-on", x === b)); $("#histChart")._yr = null; drawHist(); }));
 $$("[data-days]").forEach(b => b.addEventListener("click", () => { histDays = +b.dataset.days; $$("[data-days]").forEach(x => x.classList.toggle("seg-on", x === b)); loadHistory(); }));
 $("#histReload").addEventListener("click", loadHistory);
 $("#histCsv").addEventListener("click", () => {
   if (!hist || !hist.rows.length) { toast("No history loaded."); return; }
-  download(`history-${stamp()}.csv`, "time_iso,mean_pA,sd_pA,min_pA,max_pA,range,va_V,vref_V,bias_V\n" +
-    hist.rows.map(r => [new Date(r.t).toISOString(), r.mean, r.sd, r.min, r.max, r.range, r.va, r.vref, r.bias].join(",")).join("\n"));
+  download(`history-${stamp()}.csv`, "time_iso,mean_pA,sd_pA,min_pA,max_pA,resistance_ohm,range,va_V,vref_V,bias_V\n" +
+    hist.rows.map(r => [new Date(r.t).toISOString(), r.mean, r.sd, r.min, r.max, r.res ?? "", r.range, r.va, r.vref ?? "", r.bias].join(",")).join("\n"));
 });
 $("#tsForm").addEventListener("submit", e => { e.preventDefault(); LS.set("tsChannel", $("#tsChannel").value.trim()); LS.set("tsKey", $("#tsKey").value.trim()); loadHistory(); });
 
