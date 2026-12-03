@@ -121,6 +121,11 @@
             <button type="button" class="seg-on" data-win="120">2 min</button>
             <button type="button" data-win="600">10 min</button>
           </div>
+          <div class="seg" role="group" aria-label="Vertical scale">
+            <button type="button" class="seg-on" data-scale="auto" title="Follow the trace">Auto scale</button>
+            <button type="button" data-scale="zero" title="Always show 0">From 0</button>
+            <button type="button" data-scale="lock" title="Keep the current scale">Lock</button>
+          </div>
           <span class="spacer"></span>
           <button type="button" class="btn btn-quiet" id="chartPause">Pause</button>
           <button type="button" class="btn btn-quiet" id="chartCsv">Save CSV</button>
@@ -135,6 +140,10 @@
     <section class="view" data-view="history" aria-label="History" hidden>
       <div class="chart-block">
         <div class="chart-bar">
+          <div class="seg" role="group" aria-label="Plot">
+            <button type="button" class="seg-on" data-hplot="i">Current</button>
+            <button type="button" data-hplot="r">Resistance</button>
+          </div>
           <div class="seg" role="group" aria-label="Period">
             <button type="button" data-days="0.25">6 h</button>
             <button type="button" class="seg-on" data-days="1">24 h</button>
@@ -155,7 +164,7 @@
           <label class="field"><span>Read API key (private channels)</span><input id="tsKey" spellcheck="false"></label>
           <button class="btn" type="submit">Use this channel</button>
         </form>
-        <p class="hint">The instrument uploads a summary every 20 s: mean, spread, minimum and maximum current, range, Va, VREF and bias. Set its write key with <code>tskey &lt;key&gt;</code>.</p>
+        <p class="hint">The instrument uploads a summary every 20 s: mean, spread, minimum and maximum current (fields 1–4), range (5), Va (6), sensor resistance (7, in ohms), bias (8), and VREF in the status text. Set its write key with <code>tskey &lt;key&gt;</code>.</p>
       </details>
     </section>
 
