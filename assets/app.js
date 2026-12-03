@@ -201,7 +201,7 @@ function addBatch(d, rows) {
   const first = rows[0][0];
   if (d.lastMs != null && first - d.lastMs > 600 && first - d.lastMs < 600000) addHole(d, d.lastMs, first);
   for (const [ms, pA, r] of rows) pushSample(d, ms + d.tOff, pA, r);
-  d.lastMs = last;
+  d.lastMs = last; d.lastData = now;
   d.state.pA = rows[rows.length - 1][1]; d.state.r = rows[rows.length - 1][2];
   if (d.id === current) scheduleRender();
 }
@@ -649,7 +649,7 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
   }
   const font = `12px ${css("--font")}`;
   g.font = font; g.fillStyle = css("--ink-3");
-  if (lo === Infinity) { g.textAlign = "center"; g.fillText("No data in this window yet", L + pw / 2, T + ph / 2); return null; }
+  if (lo === Infinity) { g.textAlign = "center"; g.fillText(series[0] && series[0].empty || "No data in this window yet", L + pw / 2, T + ph / 2); return null; }
   // ---- vertical scale ----
   // Modes (chart bar): "auto" follows the trace, "zero" also keeps 0 in view, "lock" freezes the scale.
   // Auto never zooms in further than 4 % of the reading (5 fA minimum for current), so flat noise is not blown
@@ -760,8 +760,18 @@ function drawLive() {
   while (lo < hi) { const mid = (lo + hi) >> 1; if (all[mid][0] < x0 - 2000) lo = mid + 1; else hi = mid; }
   const pts = all.slice(lo);
   let series;
-  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 1500, join: 120000 }];
-  else { const b = d && d.state.bias; series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 1500, join: 120000 }]; }
+  // nothing in the window although samples came earlier: say how long the stream has been silent
+  const silent = !pts.length && all.length && d.lastData
+    ? `Nothing received from the instrument for ${Math.round((Date.now() - d.lastData) / 1000)} s: its link is stalled or it stopped streaming` : null;
+  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 1500, join: 120000, empty: silent }];
+  else {
+    const b = d && d.state.bias;
+    // resistance = bias / current has no value at (near) zero bias, so say why the chart is empty
+    const why = pts.length && (b == null || Math.abs(b) < 1e-3)
+      ? `Resistance needs a sensor bias of at least 1 mV (now ${b == null ? "unknown" : (b * 1e3).toFixed(2) + " mV"}). Set a bias on the Control page, or view Current.`
+      : pts.length ? "Current too small to work out a resistance" : silent;
+    series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 1500, join: 120000, empty: why }];
+  }
   const fmt = t => new Date(t).toLocaleTimeString([], { hour12: false });
   plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", liveTicks, liveHover && { x: liveHover, fmt });
 }
@@ -817,7 +827,8 @@ function drawHist() {
   const series = histPlot === "i"
     ? [{ pts: rows.map(r => [r.t, r.mean * 1e-12]), band: rows.map(r => [r.t, r.min * 1e-12, r.max * 1e-12]),
          color: css("--uv"), bandColor: "rgba(74,47,208,.14)", gap: 10 * 60e3 }]
-    : [{ pts: rows.map(r => [r.t, r.res]), color: css("--uv"), gap: 10 * 60e3 }];
+    : [{ pts: rows.map(r => [r.t, r.res]), color: css("--uv"), gap: 10 * 60e3,
+         empty: rows.length ? "No resistance in this period: it is only recorded while the sensor bias is at least 1 mV" : null }];
   plot(cv, series, x0, x1, histPlot === "i" ? "A" : "Ω", clockTicks,
     histHover && { x: histHover, fmt: t => new Date(t).toLocaleString([], { hour12: false }) });
 }
