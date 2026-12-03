@@ -128,12 +128,26 @@ function cloudConnect(host, user, pass, remember) {
 function setLink(text, ok) { const l = $("#linkState"); l.textContent = text; l.classList.toggle("ok", ok); }
 
 function onMessage(topic, buf) {
+  lastMsgAt = Date.now();
   const parts = topic.split("/");
   if (parts.length !== 3 || parts[0] !== P) return;
   const d = dev(parts[1]), leaf = parts[2], s = buf.toString();
   d.seen = Date.now();
-  if (leaf === "online") d.online = s === "1";
-  else if (leaf === "state") { try { d.state = JSON.parse(s); d.online = true; } catch {} }
+  if (leaf === "online") {
+    const on = s === "1";
+    if (d.online && !on) addLog(d, "— instrument went OFFLINE: its connection to the broker dropped (Wi-Fi, power or a restart)");
+    if (!d.online && on && d.everSeen) addLog(d, "— instrument back online");
+    d.online = on; d.everSeen = true;
+  }
+  else if (leaf === "state") {
+    try {
+      const st = JSON.parse(s), prev = d.state;
+      if (prev && prev.up != null && st.up != null && st.up + 5 < prev.up)
+        addLog(d, `— instrument RESTARTED (reason: ${st.rr || "unknown"}) after ${uptime(prev.up)}`);
+      if (prev && prev.wdrop != null && st.wdrop > prev.wdrop) addLog(d, `— instrument lost Wi-Fi (${st.wdrop}× since power-up)`);
+      d.state = st; d.online = true; d.everSeen = true;
+    } catch {}
+  }
   else if (leaf === "wifi") { try { d.wifi = JSON.parse(s); } catch {} }
   else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
   else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} return; }
@@ -144,9 +158,14 @@ function onMessage(topic, buf) {
 function addBatch(d, rows) {
   if (!Array.isArray(rows) || !rows.length) return;
   const last = rows[rows.length - 1][0], now = Date.now();
-  // device milliseconds -> wall clock; follow the device clock but never let the offset run backwards
+  // Device milliseconds -> wall clock. The samples carry the board's own clock, so a batch that arrives late
+  // (Wi-Fi retry, busy network) still belongs where it was measured. tOff therefore follows the FASTEST arrival
+  // seen (the true offset plus the smallest delay) and only creeps up slowly for clock drift. The old rule
+  // re-anchored on any batch more than 3 s late, which shifted every later point and left a gap in the chart.
   const off = now - last;
-  if (d.tOff == null || Math.abs(off - d.tOff) > 3000) d.tOff = off; else d.tOff = Math.max(d.tOff, off - 400);
+  if (d.tOff == null || Math.abs(off - d.tOff) > 60000) d.tOff = off;        // first batch, or the board restarted
+  else if (off < d.tOff) d.tOff = off;                                       // a faster path: trust it
+  else d.tOff += Math.min(off - d.tOff, 2);                                  // drift: at most 2 ms per batch
   for (const [ms, pA, r] of rows) pushSample(d, ms + d.tOff, pA, r);
   d.state.pA = rows[rows.length - 1][1]; d.state.r = rows[rows.length - 1][2];
   if (d.id === current) scheduleRender();
@@ -163,7 +182,22 @@ function sendLive() {
   if (transport === "cloud" && client && client.connected && current && !document.hidden) client.publish(`${P}/${current}/live`, "1");
   liveTimer = setTimeout(sendLive, 20000);
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) sendLive(); });
+// Link watchdog. A laptop waking from sleep or a Wi-Fi change can leave the WebSocket open but dead for up to
+// a minute. While an instrument is online and watched it sends something at least every 5 s, so silence for
+// 15 s means the link is stale: reconnect at once instead of waiting for the keep-alive.
+let lastMsgAt = Date.now();
+function linkCheck(force) {
+  if (transport !== "cloud" || !client) return;
+  const d = current && devices.get(current);
+  const quiet = Date.now() - lastMsgAt;
+  if (force && quiet > 8000 || (client.connected && d && d.online && !document.hidden && quiet > 15000)) {
+    setLink("Reconnecting", false); lastMsgAt = Date.now();
+    try { client.reconnect(); } catch {}
+  }
+}
+setInterval(() => linkCheck(false), 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { linkCheck(true); sendLive(); scheduleRender(); } });
+window.addEventListener("online", () => linkCheck(true));
 
 // ===================================================================== sending commands (any transport)
 async function send(cmd) {
@@ -322,8 +356,17 @@ function renderLog(all, one) {
 }
 
 // ===================================================================== rendering
-let renderQueued = false;
-function scheduleRender() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(render); } }
+// Only touch the page when something actually changed: rewriting a list 2-5 times a second while
+// someone is clicking a button in it swallows the click (the button is replaced mid-click).
+function setHTML(el, html) { if (el._html !== html) { el._html = html; el.innerHTML = html; } }
+let renderQueued = false, lastRender = 0;
+const RENDER_MIN_MS = 200;                     // at most 5 page updates a second; the chart has its own timer
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  const wait = Math.max(0, RENDER_MIN_MS - (performance.now() - lastRender));
+  setTimeout(() => requestAnimationFrame(render), wait);
+}
 function select(id) {
   current = id; LS.set("device", id);
   const d = dev(id); d.tOff = null;
@@ -331,7 +374,7 @@ function select(id) {
 }
 
 function render() {
-  renderQueued = false;
+  renderQueued = false; lastRender = performance.now();
   renderDevices();
   const d = current ? devices.get(current) : null;
   const s = d ? d.state : {};
@@ -341,6 +384,8 @@ function render() {
   if (d) {
     if (s.fw) meta.push(`firmware ${s.fw}`);
     if (s.up != null && d.online) meta.push(`running ${uptime(s.up)}`);
+    if (d.online && (s.wdrop || s.mdrop)) meta.push(`link dropped ${(s.wdrop || 0) + (s.mdrop || 0)}× since start`);
+    if (d.online && s.rr && /BROWN|CRASH|WATCHDOG/.test(s.rr)) meta.push(`last restart: ${s.rr.toLowerCase()}`);
     if (!d.online && d.seen) meta.push(`last heard ${ago(d.seen)}`);
   }
   $("#devMeta").textContent = meta.join(", ");
@@ -356,7 +401,7 @@ function render() {
     if (s.adc === 0) flags.push(`<span class="flag bad">ADC not answering</span>`);
     if (d.ota && d.ota.probation) flags.push(`<span class="flag warn">New firmware on trial</span>`);
   }
-  $("#devFlags").innerHTML = flags.join("");
+  setHTML($("#devFlags"), flags.join(""));
 
   renderLive(d, s);
   renderControl(d, s);
@@ -369,12 +414,10 @@ function renderDevices() {
   const ul = $("#deviceList");
   const list = [...devices.values()].filter(d => d.id !== "local" || transport !== "cloud").sort((a, b) => (b.online - a.online) || a.id.localeCompare(b.id));
   $("#deviceEmpty").hidden = list.length > 0;
-  ul.innerHTML = list.map(d => {
-    const pA = d.state.pA;
-    const val = d.online ? (pA != null ? minus(siStr(pA * 1e-12, "A", 4)) : "online") : "offline";
-    return `<li><button type="button" data-dev="${esc(d.id)}" aria-pressed="${d.id === current}">
-      <span class="dot${d.online ? " on" : ""}"></span><span class="d-name">${esc(d.name || d.id)}</span><span class="d-val">${esc(val)}</span></button></li>`;
-  }).join("");
+  const val = d => d.online ? (d.state.pA != null ? minus(siStr(d.state.pA * 1e-12, "A", 4)) : "online") : "offline";
+  setHTML(ul, list.map(d => `<li><button type="button" data-dev="${esc(d.id)}" aria-pressed="${d.id === current}">
+      <span class="dot${d.online ? " on" : ""}"></span><span class="d-name">${esc(d.name || d.id)}</span><span class="d-val"></span></button></li>`).join(""));
+  $$(".d-val", ul).forEach((el, i) => { const v = val(list[i]); if (el.textContent !== v) el.textContent = v; });
 }
 
 function rangeLabel(rf) { return minus(siStr(rf, "Ω", 3)).replace(/\.0+ /, " "); }
@@ -395,12 +438,12 @@ function renderLive(d, s) {
   // range ladder: one rung per feedback resistor, the active one filled with |I| / full scale
   const rs = s.ranges || [];
   const lad = $("#ladder");
-  if (!rs.length) lad.innerHTML = `<p class="ladder-cap">Ranges appear when the instrument reports in.</p>`;
+  if (!rs.length) setHTML(lad, `<p class="ladder-cap">Ranges appear when the instrument reports in.</p>`);
   else {
     const frac = pA != null ? Math.min(1, Math.abs(pA * 1e-12) * rs[s.r] / ADC_FS) : 0;
-    lad.innerHTML = `<p class="ladder-cap">${s.auto ? "Auto-range" : "Fixed range"}</p>` + rs.map((rf, i) =>
+    setHTML(lad, `<p class="ladder-cap">${s.auto ? "Auto-range" : "Fixed range"}</p>` + rs.map((rf, i) =>
       `<div class="rung${i === s.r ? " on" : ""}"><span class="rung-r">${rangeLabel(rf)}</span>
-       <span class="rung-bar"><i style="width:${i === s.r ? (frac * 100).toFixed(1) : 0}%"></i></span><span>${fsLabel(rf)}</span></div>`).join("");
+       <span class="rung-bar"><i style="width:${i === s.r ? (frac * 100).toFixed(1) : 0}%"></i></span><span>${fsLabel(rf)}</span></div>`).join(""));
   }
 
   $("#fBias").textContent = s.bias != null ? `${volts(s.bias)}${s.dac ? (s.lock ? " held" : " settling") : ""}` : "—";
@@ -420,14 +463,14 @@ function resistance(bias, pA) {
 }
 
 function renderControl(d, s) {
-  $("#cBiasState").innerHTML = s.dac === 0 ? "No bias DAC found on the instrument." :
-    s.tgt != null ? `Target <b>${volts(s.tgt)}</b>, measured <b>${volts(s.bias)}</b>, ${s.lock ? "held" : "settling"}${s.boff != null && s.boff !== 0 ? `. Offset correction ${minus(s.boff.toFixed(1))} mV.` : "."}` : "—";
-  $("#cLedState").innerHTML = s.led == null ? "—" : s.led ? `<b>On</b>, ${s.ledmA != null ? s.ledmA.toFixed(2) : "?"} mA`
-    : `<b>Off</b>${s.ledmA != null ? `, set to ${s.ledmA.toFixed(2)} mA` : ""}`;
+  setHTML($("#cBiasState"), s.dac === 0 ? "No bias DAC found on the instrument." :
+    s.tgt != null ? `Target <b>${volts(s.tgt)}</b>, measured <b>${volts(s.bias)}</b>, ${s.lock ? "held" : "settling"}${s.boff != null && s.boff !== 0 ? `. Offset correction ${minus(s.boff.toFixed(1))} mV.` : "."}` : "—");
+  setHTML($("#cLedState"), s.led == null ? "—" : s.led ? `<b>On</b>, ${s.ledmA != null ? s.ledmA.toFixed(2) : "?"} mA`
+    : `<b>Off</b>${s.ledmA != null ? `, set to ${s.ledmA.toFixed(2)} mA` : ""}`);
   $("#ledLimit").textContent = s.ledmax ? `Current (mA, up to ${s.ledmax.toFixed(1)})` : "Current (mA)";
   if (s.ledmax) $("#ledIn").max = s.ledmax;
   const rs = s.ranges || [];
-  $("#cRangeState").innerHTML = rs.length ? `<b>${rangeLabel(rs[s.r])}</b> feedback, full scale ${fsLabel(rs[s.r])}, ${s.auto ? "auto-range on" : "fixed"}` : "—";
+  setHTML($("#cRangeState"), rs.length ? `<b>${rangeLabel(rs[s.r])}</b> feedback, full scale ${fsLabel(rs[s.r])}, ${s.auto ? "auto-range on" : "fixed"}` : "—");
   const rb = $("#rangeBtns");
   const key = rs.join(",") + "|" + s.r + s.auto;
   if (rb.dataset.key !== key) {
@@ -442,29 +485,29 @@ function bars(rssi) { const n = rssi == null ? 0 : rssi > -55 ? 4 : rssi > -65 ?
 function renderNetwork(d) {
   const w = d && d.wifi;
   if (transport !== "cloud") {
-    $("#netNow").innerHTML = `<span class="sub">Over Bluetooth or USB the network list is printed in the console. Saving a network below still works.</span>`;
-    $("#savedList").innerHTML = `<li class="empty">Send <code>wifi</code> to list saved networks.</li>`;
-    $("#scanList").innerHTML = `<li class="empty">Send <code>wifi scan</code>, then <code>wifi</code>.</li>`;
+    setHTML($("#netNow"), `<span class="sub">Over Bluetooth or USB the network list is printed in the console. Saving a network below still works.</span>`);
+    setHTML($("#savedList"), `<li class="empty">Send <code>wifi</code> to list saved networks.</li>`);
+    setHTML($("#scanList"), `<li class="empty">Send <code>wifi scan</code>, then <code>wifi</code>.</li>`);
     return;
   }
   if (!w) {
-    $("#netNow").innerHTML = `<span class="sub">${d ? "Waiting for the instrument's network report." : "Pick an instrument."}</span>`;
-    $("#savedList").innerHTML = ""; $("#scanList").innerHTML = ""; return;
+    setHTML($("#netNow"), `<span class="sub">${d ? "Waiting for the instrument's network report." : "Pick an instrument."}</span>`);
+    setHTML($("#savedList"), ""); setHTML($("#scanList"), ""); return;
   }
-  $("#netNow").innerHTML = w.cur
+  setHTML($("#netNow"), w.cur
     ? `<span class="big">${esc(w.cur)}</span><span class="sub">${w.rssi} dBm, ${esc(w.ip)}</span>`
-    : `<span class="big">Not connected</span><span class="sub">Looking for a saved network</span>`;
-  $("#savedList").innerHTML = w.saved.length ? w.saved.map(n => `<li>${bars(n.rssi)}
+    : `<span class="big">Not connected</span><span class="sub">Looking for a saved network</span>`);
+  setHTML($("#savedList"), w.saved.length ? w.saved.map(n => `<li>${bars(n.rssi)}
       <span><span class="n-name">${esc(n.ssid)}</span><br><span class="n-sub">${n.ssid === w.cur ? "Connected" : n.rssi == null ? "Not in range" : "In range"}${n.eap ? ", university login" : ""}</span></span>
       <span class="n-act">${n.ssid !== w.cur ? `<button class="btn btn-quiet" data-wuse="${esc(n.ssid)}" ${n.rssi == null ? "disabled" : ""}>Switch</button>` : ""}
       <button class="btn btn-quiet" data-wdel="${esc(n.ssid)}">Forget</button></span></li>`).join("")
-    : `<li class="empty">No saved networks.</li>`;
+    : `<li class="empty">No saved networks.</li>`);
   const saved = new Set(w.saved.map(n => n.ssid));
   const scan = w.scan.filter(n => !saved.has(n.ssid));
-  $("#scanList").innerHTML = scan.length ? scan.map(n => `<li>${bars(n.rssi)}
+  setHTML($("#scanList"), scan.length ? scan.map(n => `<li>${bars(n.rssi)}
       <span><span class="n-name">${esc(n.ssid)}</span><br><span class="n-sub">${n.eap ? "University login" : n.lock ? "Password" : "Open"}, ${n.rssi} dBm</span></span>
       <span class="n-act"><button class="btn btn-quiet" data-wadd="${esc(n.ssid)}" data-eap="${n.eap ? 1 : 0}">Add</button></span></li>`).join("")
-    : `<li class="empty">${w.age == null ? "No scan yet." : "Nothing new in range."}</li>`;
+    : `<li class="empty">${w.age == null ? "No scan yet." : "Nothing new in range."}</li>`);
 }
 
 let manifest = null;
@@ -493,7 +536,7 @@ function renderFirmware(d, s) {
 function uptime(s) { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; }
 function ago(t) { const s = Math.round((Date.now() - t) / 1000); return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : new Date(t).toLocaleString(); }
 setInterval(() => {                                   // an instrument that stops talking is shown offline
-  for (const d of devices.values()) if (d.online && transport === "cloud" && d.seen && Date.now() - d.seen > 150000) d.online = false;   // unwatched boards report every 60 s
+  for (const d of devices.values()) if (d.online && transport === "cloud" && d.seen && Date.now() - d.seen > 150000) { d.online = false; addLog(d, "— no message from the instrument for 150 s: shown as offline"); }   // unwatched boards report every 60 s
   scheduleRender();
 }, 5000);
 
@@ -603,11 +646,14 @@ function relTicks(x0, x1) {
 function drawLive() {
   const cv = $("#liveChart"); if (!cv || $('.view[data-view="live"]').hidden) return;
   const d = current && devices.get(current);
-  const pts = d ? d.samples : [];
-  const x1 = paused && pts.length ? pts[pts.length - 1][0] : Date.now(), x0 = x1 - winS * 1000;
+  const all = d ? d.samples : [];
+  const x1 = paused && all.length ? all[all.length - 1][0] : Date.now(), x0 = x1 - winS * 1000;
+  let lo = 0, hi = all.length;                 // binary search: first sample inside the window
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (all[mid][0] < x0 - 2000) lo = mid + 1; else hi = mid; }
+  const pts = all.slice(lo);
   let series;
-  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 2000 }];
-  else { const b = d && d.state.bias; series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 2000 }]; }
+  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 1500 }];
+  else { const b = d && d.state.bias; series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 1500 }]; }
   const fmt = t => new Date(t).toLocaleTimeString([], { hour12: false });
   plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", relTicks, liveHover && { x: liveHover, fmt });
 }
