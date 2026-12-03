@@ -1,8 +1,8 @@
 {
-  "version": "10.2.4",
-  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.2.4.bin",
-  "sha256": "04b85e57b9ec50419baca9f565bb86b70c53af6abb0f939fbc8f1308ae75096f",
-  "size": 1543680,
-  "notes": "Gap fills report completion and are retried; replies never wait behind a backed-up link; no serial output work without a USB computer.",
+  "version": "10.2.5",
+  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.2.5.bin",
+  "sha256": "8d70ad7362f25f97119f14d7706d2f46c1fecad48ece3aa1adf4c1297a558e94",
+  "size": 1544112,
+  "notes": "Measurement no longer pauses when the Wi-Fi link is slow (publishing moved to its own task); gap fills complete and retry.",
   "base_url": "https://IdaraN.github.io/uvchem/firmware/"
 }
