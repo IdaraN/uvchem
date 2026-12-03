@@ -1,8 +1,8 @@
 {
-  "version": "10.2.2",
-  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.2.2.bin",
-  "sha256": "d81b1f6d369f8fea32806d39b31ccea86ea6eb038a5fe6a8436b800d1b2985be",
-  "size": 1543488,
-  "notes": "Resistance to ThingSpeak field 7; faster control updates on the website",
+  "version": "10.2.4",
+  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.2.4.bin",
+  "sha256": "04b85e57b9ec50419baca9f565bb86b70c53af6abb0f939fbc8f1308ae75096f",
+  "size": 1543680,
+  "notes": "Gap fills report completion and are retried; replies never wait behind a backed-up link; no serial output work without a USB computer.",
   "base_url": "https://IdaraN.github.io/uvchem/firmware/"
 }
