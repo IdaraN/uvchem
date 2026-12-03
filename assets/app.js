@@ -169,6 +169,7 @@ function onMessage(topic, buf, packet) {
         addLog(d, `— instrument RESTARTED (reason: ${st.rr || "unknown"}) after ${uptime(prev.up)}`);
       if (!stored && prev && prev.wdrop != null && st.wdrop > prev.wdrop) addLog(d, `— instrument lost Wi-Fi (${st.wdrop}× since power-up)`);
       d.state = st;
+      if (!stored) d.sessEnd = st.sess && st.rem > 0 ? Date.now() + st.rem * 1000 : null;
       if (stored && st.up != null) d.storedAge = st.up;      // only for display: how long it had run when last heard
     } catch {}
   }
@@ -398,6 +399,10 @@ function parseStatusLine(d, line) {
     s.led = +m[1]; if (m[3]) { s.ledmA = +m[3]; s.ledmax = +m[4]; } else if (+m[2]) s.ledmA = +m[2];
   }
   else if ((m = line.match(/^# RANGES (.+)/))) s.ranges = m[1].split(",").map(Number);
+  else if ((m = line.match(/^# MEASUREMENT (?:started|resumed after a restart): (?:(\d+) min|until stopped)/))) {
+    s.sess = 1; s.rem = m[1] ? +m[1] * 60 : -1; d.sessEnd = m[1] ? Date.now() + +m[1] * 60000 : null;
+  }
+  else if (/^# MEASUREMENT stopped/.test(line)) { s.sess = 0; s.rem = 0; d.sessEnd = null; }
   else if ((m = line.match(/^# ADS1220 (OK|SPI FAILED) range=(\d+) auto=(\d) acq=(\d) .*avg=(\d+)/))) {
     s.adc = m[1] === "OK" ? 1 : 0; s.r = +m[2]; s.auto = +m[3]; s.acq = +m[4]; s.navg = +m[5];
   }
@@ -474,6 +479,8 @@ function render() {
     if (transport === "cloud" && s.ssid) flags.push(`<span class="flag">${esc(s.ssid)}${s.rssi != null ? `, ${s.rssi} dBm` : ""}</span>`);
     if (transport === "ble") flags.push(`<span class="flag">Bluetooth</span>`);
     if (transport === "usb") flags.push(`<span class="flag">USB</span>`);
+    if (d.online && s.sess === 0) flags.push(`<span class="flag">Idle</span>`);
+    if (d.online && s.sess === 1) flags.push(`<span class="flag uv">Measuring${sessLeft(d) ? `, ${sessLeft(d)} left` : ""}</span>`);
     if (s.zero) flags.push(`<span class="flag warn">Zeroing</span>`);
     if (s.bn) flags.push(`<span class="flag warn">Nulling bias</span>`);
     if (s.led) flags.push(`<span class="flag uv">UV LED on${s.ledmA != null ? `, ${s.ledmA.toFixed(1)} mA` : ""}</span>`);
@@ -483,7 +490,7 @@ function render() {
   setHTML($("#devFlags"), flags.join(""));
 
   renderLive(d, s);
-  renderControl(d, s);
+  renderSession(d, s); renderControl(d, s);
   renderNetwork(d);
   renderFirmware(d, s);
   drawLive();
@@ -508,8 +515,9 @@ function renderLive(d, s) {
     const [v, u] = si(pA * 1e-12, "A", 5);
     $("#rdValue").textContent = minus(v); $("#rdUnit").textContent = u;
   } else { $("#rdValue").textContent = "—"; $("#rdUnit").textContent = ""; }
-  el.classList.toggle("stale", !d || !d.online);
+  el.classList.toggle("stale", !d || !d.online || s.sess === 0);
   let sub = !d ? "Pick an instrument on the left." : d.checking ? "Checking whether the instrument is on…" : !d.online ? "Instrument offline. The last reading it sent is shown."
+    : s.sess === 0 ? "Idle. This is the last reading of the previous measurement."
     : s.zero ? "Zeroing: the input relay is open." : s.acq === 0 ? "Acquisition is stopped (a1 to restart)."
     : transport === "cloud" && !d.samples.length ? "Waiting for the live stream (starts within a few seconds)." : "Sensor current, filtered.";
   $("#rdSub").textContent = sub;
@@ -541,6 +549,22 @@ function resistance(bias, pA) {
   return Math.abs(bias / (pA * 1e-12));          // magnitude: the sign only says which way the current flows
 }
 
+// time left in the running measurement, from the end time the instrument reported
+function sessLeft(d) {
+  if (!d || !d.sessEnd) return "";
+  const m = Math.max(0, Math.ceil((d.sessEnd - Date.now()) / 60000));
+  return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min` : `${m} min`;
+}
+function renderSession(d, s) {
+  const on = s.sess === 1, known = s.sess != null;
+  const end = d && d.sessEnd ? new Date(d.sessEnd).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  setHTML($("#cSessState"), !known ? "Waiting for the instrument (measurements need firmware 10.3.0 or newer)." :
+    on ? (d.sessEnd ? `<b>Measuring</b>, ${sessLeft(d)} left (ends about ${end}).` : `<b>Measuring</b> until you stop it.`)
+       : `<b>Idle.</b> Choose a length and start.`);
+  $("#sessStartBtn").textContent = on ? "Restart with this length" : "Start measurement";
+  $("#sessStopBtn").disabled = !on;
+  $("#idleNote").hidden = !(known && !on && d && d.online);
+}
 function renderControl(d, s) {
   setHTML($("#cBiasState"), s.dac === 0 ? "No bias DAC found on the instrument." :
     s.tgt != null ? `Target <b>${volts(s.tgt)}</b>, measured <b>${volts(s.bias)}</b>, ${s.lock ? "held" : "settling"}${s.boff != null && s.boff !== 0 ? `. Offset correction ${minus(s.boff.toFixed(1))} mV.` : "."}` : "—");
@@ -925,6 +949,18 @@ $("#histCsv").addEventListener("click", () => {
 });
 $("#tsForm").addEventListener("submit", e => { e.preventDefault(); LS.set("tsChannel", $("#tsChannel").value.trim()); LS.set("tsKey", $("#tsKey").value.trim()); loadHistory(); });
 
+$("#sessLen").addEventListener("change", () => { $("#sessCustomWrap").hidden = $("#sessLen").value !== "custom"; });
+function lenText(min) { return min >= 60 ? `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ""}` : `${min} min`; }
+$("#sessForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  let min = $("#sessLen").value;
+  if (min === "custom") { min = parseInt($("#sessCustom").value, 10); if (!(min >= 1 && min <= 600)) { toast("Choose 1 to 600 minutes."); return; } }
+  else min = +min;
+  const d = current && devices.get(current);
+  if (d && d.state.sess === 1 && !(await confirmBox("A measurement is running. Start again with the new length?"))) return;
+  if (await send(`start ${min}${$("#sessZero").checked ? "" : " nozero"}`))
+    toast(min ? `Measurement started for ${lenText(min)}.` : "Measurement started. It runs until you stop it.");
+});
 $("#biasForm").addEventListener("submit", async e => {
   e.preventDefault(); const v = parseFloat($("#biasIn").value);
   if (!(v >= 0 && v <= 4)) { toast("Bias must be between 0 and 4 V."); return; }
