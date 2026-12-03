@@ -170,6 +170,7 @@ function onMessage(topic, buf, packet) {
       if (!stored && prev && prev.wdrop != null && st.wdrop > prev.wdrop) addLog(d, `— instrument lost Wi-Fi (${st.wdrop}× since power-up)`);
       d.state = st;
       if (!stored) d.sessEnd = st.sess && st.rem > 0 ? Date.now() + st.rem * 1000 : null;
+      if (st.crash && d.crashShown !== st.crash) { d.crashShown = st.crash; addLog(d, "# " + st.crash); }
       if (stored && st.up != null) d.storedAge = st.up;      // only for display: how long it had run when last heard
     } catch {}
   }
@@ -470,6 +471,7 @@ function render() {
     if (s.up != null && d.online) meta.push(`running ${uptime(s.up)}`);
     if (d.online && (s.wdrop || s.mdrop)) meta.push(`link dropped ${(s.wdrop || 0) + (s.mdrop || 0)}× since start`);
     if (d.online && s.rr && /BROWN|CRASH|WATCHDOG/.test(s.rr)) meta.push(`last restart: ${s.rr.toLowerCase()}`);
+    if (d.online && s.crash) meta.push(s.crash.replace(/^CRASH REPORT: /, "crash: "));
     if (!d.online && !d.checking && d.seen) meta.push(`last heard ${ago(d.seen)}`);
   }
   $("#devMeta").textContent = meta.join(", ");
@@ -555,14 +557,24 @@ function sessLeft(d) {
   const m = Math.max(0, Math.ceil((d.sessEnd - Date.now()) / 60000));
   return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min` : `${m} min`;
 }
+// the LED schedule of the running measurement, in clock times
+function ledPlan(s) {
+  if (!(s.sled > 0) || (!s.sledat && !s.sledfor) || s.sel == null) return "";
+  const t0 = Date.now() - s.sel * 1000, hm = m => new Date(t0 + m * 60000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return ` (scheduled on at ${hm(s.sledat || 0)}${s.sledfor ? `, off at ${hm((s.sledat || 0) + s.sledfor)}` : ""})`;
+}
 function renderSession(d, s) {
   const on = s.sess === 1, known = s.sess != null;
   const end = d && d.sessEnd ? new Date(d.sessEnd).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
   setHTML($("#cSessState"), !known ? "Waiting for the instrument (measurements need firmware 10.3.0 or newer)." :
-    on ? (d.sessEnd ? `<b>Measuring</b>, ${sessLeft(d)} left (ends about ${end}).` : `<b>Measuring</b> until you stop it.`)
+    on ? (d.sessEnd ? `<b>Measuring</b>, ${sessLeft(d)} left (ends about ${end})` : `<b>Measuring</b> until you stop it`) +
+         `${s.tgt != null ? `, bias ${s.tgt.toFixed(3)} V` : ""}, UV LED ${s.led ? `on at ${(s.ledmA || 0).toFixed(2)} mA` : "off"}${ledPlan(s)}.`
        : `<b>Idle.</b> Choose a length and start.`);
   $("#sessStartBtn").textContent = on ? "Restart with this length" : "Start measurement";
   $("#sessStopBtn").disabled = !on;
+  if (s.iclk != null && document.activeElement !== $("#idleClk")) $("#idleClk").checked = s.iclk < 240;
+  const lmA = $("#sessLedmA"); if (s.ledmA && !lmA.value) lmA.placeholder = s.ledmA.toFixed(2);
+  const bi = $("#sessBias"); if (s.tgt != null && document.activeElement !== bi) bi.placeholder = `now ${s.tgt.toFixed(3)}`;
   $("#idleNote").hidden = !(known && !on && d && d.online);
 }
 function renderControl(d, s) {
@@ -950,6 +962,8 @@ $("#histCsv").addEventListener("click", () => {
 $("#tsForm").addEventListener("submit", e => { e.preventDefault(); LS.set("tsChannel", $("#tsChannel").value.trim()); LS.set("tsKey", $("#tsKey").value.trim()); loadHistory(); });
 
 $("#sessLen").addEventListener("change", () => { $("#sessCustomWrap").hidden = $("#sessLen").value !== "custom"; });
+$("#sessLed").addEventListener("change", () => { $$(".sess-led").forEach(x => x.hidden = $("#sessLed").value !== "on"); });
+$("#idleClk").addEventListener("change", e => send(`idleclk ${e.target.checked ? 80 : 240}`));
 function lenText(min) { return min >= 60 ? `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ""}` : `${min} min`; }
 $("#sessForm").addEventListener("submit", async e => {
   e.preventDefault();
@@ -958,7 +972,23 @@ $("#sessForm").addEventListener("submit", async e => {
   else min = +min;
   const d = current && devices.get(current);
   if (d && d.state.sess === 1 && !(await confirmBox("A measurement is running. Start again with the new length?"))) return;
-  if (await send(`start ${min}${$("#sessZero").checked ? "" : " nozero"}`))
+  let extra = "";
+  const bv = $("#sessBias").value.trim();
+  if (bv !== "") { const b = parseFloat(bv); if (!(b >= 0 && b <= 4)) { toast("Bias must be between 0 and 4 V."); return; } extra += ` bias=${b.toFixed(4)}`; }
+  const lm = $("#sessLed").value;
+  if (lm === "off") extra += " led=off";
+  if (lm === "on") {
+    const v = parseFloat($("#sessLedmA").value), max = d && d.state.ledmax;
+    if (!(v > 0)) { toast("Enter the LED current in mA."); return; }
+    if (max && v > max) { toast(`The LED maximum is ${max.toFixed(1)} mA on this instrument.`); return; }
+    extra += ` led=${v.toFixed(2)}`;
+    const at = parseInt($("#sessLedAt").value || "0", 10), dur = parseInt($("#sessLedFor").value || "0", 10);
+    if (!(at >= 0) || !(dur >= 0)) { toast("LED times are whole minutes, 0 or more."); return; }
+    if (min && at >= min) { toast(`The LED would turn on after the ${lenText(min)} measurement ends.`); return; }
+    if (at) extra += ` ledat=${at}`;
+    if (dur) extra += ` ledfor=${dur}`;
+  }
+  if (await send(`start ${min}${$("#sessZero").checked ? "" : " nozero"}${extra}`))
     toast(min ? `Measurement started for ${lenText(min)}.` : "Measurement started. It runs until you stop it.");
 });
 $("#biasForm").addEventListener("submit", async e => {
