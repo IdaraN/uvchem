@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/style.css?v=20261203a">
+<link rel="stylesheet" href="assets/style.css?v=20261203d">
 </head>
 <body>
 
@@ -78,7 +78,7 @@
 
     <div class="rail-foot">
       <span id="linkState" class="link-state">Connecting</span>
-      <span class="site-ver" title="Website version">site 20261203a</span>
+      <span class="site-ver" title="Website version">site 20261203d</span>
       <button class="btn btn-quiet" id="signOut" type="button">Sign out</button>
     </div>
   </aside>
@@ -191,11 +191,19 @@
               </select>
             </label>
             <label class="field field-num" id="sessCustomWrap" hidden><span>Minutes (1–600)</span><input id="sessCustom" type="number" min="1" max="600" step="1"></label>
+            <label class="field field-num"><span>Sensor bias (V)</span><input id="sessBias" type="number" min="0" max="4" step="0.001" inputmode="decimal" placeholder="keep"></label>
+            <label class="field"><span>UV LED</span>
+              <select id="sessLed"><option value="off">Off</option><option value="on">On</option><option value="keep" selected>Keep as it is</option></select>
+            </label>
+            <label class="field field-num sess-led" hidden><span>LED current (mA)</span><input id="sessLedmA" type="number" min="0.1" max="40" step="0.1" inputmode="decimal"></label>
+            <label class="field field-num sess-led" hidden><span>Turn on after (min)</span><input id="sessLedAt" type="number" min="0" max="599" step="1" placeholder="0 = at start"></label>
+            <label class="field field-num sess-led" hidden><span>Keep on for (min)</span><input id="sessLedFor" type="number" min="0" max="600" step="1" placeholder="0 = to the end"></label>
             <label class="check"><input type="checkbox" id="sessZero" checked> Zero all ranges first (about 30 s)</label>
             <button class="btn btn-primary" type="submit" id="sessStartBtn">Start measurement</button>
             <button class="btn" type="button" id="sessStopBtn" data-cmd="stop" data-confirm="Stop the measurement? The instrument goes idle: no readings, no history uploads, UV LED off.">Stop</button>
           </form>
           <p class="hint">Between measurements the instrument idles to save power. It stays online, so you can start the next measurement from here.</p>
+          <label class="check"><input type="checkbox" id="idleClk"> Slow the processor while idle (80 MHz, saves about 15–20 mA)</label>
         </section>
 
         <section class="ctl">
@@ -370,8 +378,8 @@
   </symbol>
 </svg>
 
-<script src="config.js?v=20261203a"></script>
+<script src="config.js?v=20261203d"></script>
 <script src="vendor/mqtt.min.js"></script>
-<script src="assets/app.js?v=20261203a"></script>
+<script src="assets/app.js?v=20261203d"></script>
 </body>
 </html>
