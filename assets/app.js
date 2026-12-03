@@ -1,0 +1,821 @@
+/* UV-Chem Sensor Network - website logic.
+   Talks to the instruments three ways, all through the same command text the firmware understands:
+     cloud      MQTT over secure WebSocket to the cloud broker (EMQX Cloud) (topics <prefix>/<device id>/...)
+     Bluetooth  Web Bluetooth, same service as the old dashboard
+     USB        Web Serial, the "D,..." and "# ..." lines                                              */
+(() => {
+"use strict";
+
+const CFG = Object.assign({ broker: "", wsPort: 8084, wsPath: "/mqtt", topicPrefix: "uvchem",
+  thingspeak: { channel: "", readKey: "" }, siteName: "UV-Chem Sensor Network", labName: "" }, window.UVCHEM_CONFIG || {});
+const P = CFG.topicPrefix;
+const BLE_SVC = "a5f0c0de-0001-4a6b-9c3e-1f2e3d4c5b6a", BLE_DATA = "a5f0c0de-0002-4a6b-9c3e-1f2e3d4c5b6a",
+      BLE_CMD = "a5f0c0de-0003-4a6b-9c3e-1f2e3d4c5b6a", BLE_STATUS = "a5f0c0de-0004-4a6b-9c3e-1f2e3d4c5b6a";
+const ADC_FS = 2.048;                      // volts, ADS1220 full scale
+const MAX_POINTS = 20 * 60 * 12;           // 12 min at 20 samples per second
+const LS = {                               // localStorage, guarded (private windows can throw)
+  get(k, d) { try { const v = localStorage.getItem("uvchem." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem("uvchem." + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem("uvchem." + k); } catch {} }
+};
+const SS = {
+  get(k) { try { return JSON.parse(sessionStorage.getItem("uvchem." + k)); } catch { return null; } },
+  set(k, v) { try { sessionStorage.setItem("uvchem." + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { sessionStorage.removeItem("uvchem." + k); } catch {} }
+};
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+document.title = CFG.siteName;
+$$(".site-name").forEach(e => e.textContent = CFG.siteName);
+
+// ===================================================================== number formatting
+const PREFIX = [[1e-15, "f"], [1e-12, "p"], [1e-9, "n"], [1e-6, "µ"], [1e-3, "m"], [1, ""], [1e3, "k"], [1e6, "M"], [1e9, "G"], [1e12, "T"]];
+function si(v, unit, digits = 4) {                     // 0.0000000026541 A -> ["2.654", "nA"]
+  if (v == null || !isFinite(v)) return ["—", unit];
+  const a = Math.abs(v);
+  let p = PREFIX[0];
+  for (const q of PREFIX) if (a >= q[0] * 0.9995) p = q;
+  if (a === 0) p = [1e-12, "p"];
+  const x = v / p[0];
+  const d = Math.max(0, digits - 1 - Math.floor(Math.log10(Math.max(Math.abs(x), 1e-9))));
+  return [x.toFixed(Math.min(d, 6)), p[1] + unit];
+}
+const siStr = (v, unit, digits) => si(v, unit, digits).join(" ");
+const volts = (v, dp = 3) => v == null || !isFinite(v) ? "—" : `${v.toFixed(dp)} V`;
+const minus = s => s.replace(/^-/, "−");
+
+// ===================================================================== state
+const devices = new Map();                // id -> device record
+let current = null;                       // selected device id
+let transport = null;                     // "cloud" | "ble" | "usb"
+function dev(id) {
+  if (!devices.has(id)) devices.set(id, { id, online: false, state: {}, wifi: null, ota: null, samples: [], seen: 0, log: [], tOff: null });
+  return devices.get(id);
+}
+
+// ===================================================================== views and routing
+const VIEWS = ["live", "history", "control", "network", "firmware", "console"];
+function route() {
+  let v = location.hash.slice(1);
+  if (!VIEWS.includes(v)) v = "live";
+  $$(".view").forEach(s => s.hidden = s.dataset.view !== v);
+  $$(".nav a").forEach(a => { if (a.dataset.view === v) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+  if (v === "history") loadHistory();
+  if (v === "firmware") loadManifest();
+  if (v === "console") { renderLog(true); }
+  requestAnimationFrame(() => { drawLive(); drawHist(); });
+}
+window.addEventListener("hashchange", route);
+
+// ===================================================================== toast and confirm
+let toastT = 0;
+function toast(msg, ms = 3200) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, ms);
+}
+function confirmBox(text, yes = "Continue") {
+  const d = $("#confirmDlg");
+  if (!d.showModal) return Promise.resolve(window.confirm(text));
+  $("#confirmText").textContent = text; $("#confirmYes").textContent = yes;
+  d.returnValue = ""; d.showModal();
+  return new Promise(res => d.addEventListener("close", () => res(d.returnValue === "yes"), { once: true }));
+}
+
+// ===================================================================== cloud link (MQTT)
+let client = null, liveTimer = 0;
+function signedIn(on) { $("#signin").hidden = on; $("#app").hidden = !on; if (on) route(); else drawArt(); }
+
+function cloudConnect(host, user, pass, remember) {
+  const err = $("#signinError"), btn = $("#signinBtn");
+  err.hidden = true; btn.classList.add("is-busy"); btn.disabled = true;
+  const url = `wss://${host}:${CFG.wsPort}${CFG.wsPath}`;
+  let first = true;
+  const c = mqtt.connect(url, {
+    username: user, password: pass, clientId: "web-" + Math.random().toString(16).slice(2, 10),
+    clean: true, reconnectPeriod: 4000, connectTimeout: 12000, keepalive: 30
+  });
+  const fail = msg => {
+    btn.classList.remove("is-busy"); btn.disabled = false;
+    err.textContent = msg; err.hidden = false; c.end(true);
+  };
+  c.on("connect", () => {
+    if (first) {
+      first = false; client = c; transport = "cloud";
+      btn.classList.remove("is-busy"); btn.disabled = false;
+      LS.set("host", host); LS.set("user", user);
+      if (remember) LS.set("pass", pass); else { LS.del("pass"); SS.set("pass", pass); }
+      signedIn(true);
+    }
+    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/log`], { qos: 0 });
+    setLink("Cloud connected", true);
+    sendLive();
+  });
+  c.on("reconnect", () => setLink("Reconnecting", false));
+  c.on("offline", () => setLink("Offline, retrying", false));
+  c.on("error", e => {
+    const m = String(e && e.message || e);
+    if (first) {
+      if (/auth|Bad user|5|not authori/i.test(m) && /Connection refused/i.test(m)) fail("The broker refused this username or password.");
+      else fail("Could not reach the broker. Check the broker address and your internet connection.");
+    } else setLink("Link error", false);
+  });
+  c.on("close", () => { if (first && !c.connected) { /* handled by error/timeout */ } });
+  setTimeout(() => { if (first) fail("No answer from the broker after 12 s. Check the broker address."); }, 13000);
+  c.on("message", onMessage);
+}
+function setLink(text, ok) { const l = $("#linkState"); l.textContent = text; l.classList.toggle("ok", ok); }
+
+function onMessage(topic, buf) {
+  const parts = topic.split("/");
+  if (parts.length !== 3 || parts[0] !== P) return;
+  const d = dev(parts[1]), leaf = parts[2], s = buf.toString();
+  d.seen = Date.now();
+  if (leaf === "online") d.online = s === "1";
+  else if (leaf === "state") { try { d.state = JSON.parse(s); d.online = true; } catch {} }
+  else if (leaf === "wifi") { try { d.wifi = JSON.parse(s); } catch {} }
+  else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
+  else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} return; }
+  else if (leaf === "log") { addLog(d, s); }
+  if (!current && d.online) select(d.id);
+  scheduleRender();
+}
+function addBatch(d, rows) {
+  if (!Array.isArray(rows) || !rows.length) return;
+  const last = rows[rows.length - 1][0], now = Date.now();
+  // device milliseconds -> wall clock; follow the device clock but never let the offset run backwards
+  const off = now - last;
+  if (d.tOff == null || Math.abs(off - d.tOff) > 3000) d.tOff = off; else d.tOff = Math.max(d.tOff, off - 400);
+  for (const [ms, pA, r] of rows) pushSample(d, ms + d.tOff, pA, r);
+  d.state.pA = rows[rows.length - 1][1]; d.state.r = rows[rows.length - 1][2];
+  if (d.id === current) scheduleRender();
+}
+function pushSample(d, t, pA, r) {
+  if (paused && d.id === current) return;
+  d.samples.push([t, pA, r]);
+  if (d.samples.length > MAX_POINTS) d.samples.splice(0, d.samples.length - MAX_POINTS);
+}
+
+// tell the selected instrument someone is watching, so it streams every sample (it stops 60 s after the last ping)
+function sendLive() {
+  clearTimeout(liveTimer);
+  if (transport === "cloud" && client && client.connected && current && !document.hidden) client.publish(`${P}/${current}/live`, "1");
+  liveTimer = setTimeout(sendLive, 20000);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) sendLive(); });
+
+// ===================================================================== sending commands (any transport)
+async function send(cmd) {
+  cmd = cmd.trim(); if (!cmd) return false;
+  const d = current && dev(current);
+  if (d) addLog(d, "> " + cmd, true);
+  try {
+    if (transport === "cloud") {
+      if (!client || !client.connected) throw new Error("The cloud link is down; the command was not sent.");
+      if (!current) throw new Error("Pick an instrument first.");
+      if (d && !d.online) toast("This instrument is offline; it will not receive the command.");
+      client.publish(`${P}/${current}/cmd`, cmd, { qos: 1 });
+    } else if (transport === "ble") await bleSend(cmd);
+    else if (transport === "usb") await usbSend(cmd);
+    else throw new Error("Not connected.");
+    return true;
+  } catch (e) { toast(e.message || String(e)); return false; }
+}
+
+// ===================================================================== Bluetooth
+let ble = null;
+async function bleConnect() {
+  if (!navigator.bluetooth) { toast("This browser has no Bluetooth access. Use Chrome or Edge on a computer or Android."); return; }
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [BLE_SVC] }] });
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(BLE_SVC);
+    const data = await svc.getCharacteristic(BLE_DATA), cmd = await svc.getCharacteristic(BLE_CMD), st = await svc.getCharacteristic(BLE_STATUS);
+    ble = { device, cmd };
+    startLocal("ble", device.name || "Bluetooth instrument");
+    const d = dev("local");
+    data.addEventListener("characteristicvaluechanged", e => {
+      const v = e.target.value; if (v.byteLength < 13) return;
+      const ms = v.getUint32(0, true), pA = v.getFloat32(8, true), r = v.getUint8(12);
+      if (d.tOff == null) d.tOff = Date.now() - ms;
+      pushSample(d, ms + d.tOff, pA, r); d.state.pA = pA; d.state.r = r; d.seen = Date.now(); scheduleRender();
+    });
+    st.addEventListener("characteristicvaluechanged", e => localLine(new TextDecoder().decode(e.target.value)));
+    await data.startNotifications(); await st.startNotifications();
+    device.addEventListener("gattserverdisconnected", () => { dev("local").online = false; setLink("Bluetooth disconnected", false); scheduleRender(); });
+    setLink("Bluetooth connected", true);
+    await send("s");
+  } catch (e) { if (e.name !== "NotFoundError") toast("Bluetooth: " + e.message); }
+}
+async function bleSend(cmd) {               // 20 bytes per write; every piece but the last starts with "~"
+  if (!ble || !ble.device.gatt.connected) throw new Error("Bluetooth is not connected.");
+  const enc = new TextEncoder(), bytes = enc.encode(cmd);
+  const pieces = [];
+  let i = 0;
+  while (bytes.length - i > 20) { pieces.push(new Uint8Array([126, ...bytes.slice(i, i + 19)])); i += 19; }
+  pieces.push(bytes.slice(i));
+  for (const p of pieces) {
+    if (ble.cmd.writeValueWithResponse) await ble.cmd.writeValueWithResponse(p); else await ble.cmd.writeValue(p);
+  }
+}
+
+// ===================================================================== USB
+let usb = null;
+async function usbConnect() {
+  if (!navigator.serial) { toast("This browser has no USB serial access. Use Chrome or Edge on a computer."); return; }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    const writer = port.writable.getWriter();
+    usb = { port, writer };
+    startLocal("usb", "USB instrument");
+    setLink("USB connected", true);
+    readSerial(port);
+    await send("s");
+  } catch (e) { if (e.name !== "NotFoundError") toast("USB: " + e.message); }
+}
+async function readSerial(port) {
+  const dec = new TextDecoder(); let buf = "";
+  const d = dev("local");
+  while (port.readable) {
+    const reader = port.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let k;
+        while ((k = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, k).replace(/\r$/, ""); buf = buf.slice(k + 1);
+          if (line.startsWith("D,")) {
+            const f = line.split(","); const ms = +f[1], pA = +f[3], r = +f[4];
+            if (d.tOff == null) d.tOff = Date.now() - ms;
+            pushSample(d, ms + d.tOff, pA, r); d.state.pA = pA; d.state.r = r; d.seen = Date.now(); scheduleRender();
+          } else if (line.startsWith("#")) localLine(line);
+        }
+      }
+    } catch { /* port lost */ } finally { reader.releaseLock(); }
+    break;
+  }
+  d.online = false; setLink("USB disconnected", false); scheduleRender();
+}
+async function usbSend(cmd) {
+  if (!usb) throw new Error("USB is not connected.");
+  await usb.writer.write(new TextEncoder().encode(cmd + "\n"));
+}
+
+function startLocal(kind, name) {
+  transport = kind;
+  const d = dev("local"); d.online = true; d.name = name; d.seen = Date.now();
+  current = "local";
+  signedIn(true);
+  $("#signOut").textContent = "Disconnect";
+  $$('.nav a[data-view="history"], .nav a[data-view="network"], .nav a[data-view="firmware"]').forEach(a => a.hidden = false);
+  scheduleRender();
+}
+// local links only carry "# ..." text, so rebuild the state the cloud link would have sent
+function localLine(line) {
+  const d = dev("local"), s = d.state; let m;
+  addLog(d, line);
+  if ((m = line.match(/^# AUX Va=(\S+) VREF=(\S+) bias=(\S+).*?(?:target=(\S+))?/))) {
+    s.va = parseFloat(m[1]); s.vref = parseFloat(m[2]); s.bias = parseFloat(m[3]); if (m[4]) s.tgt = parseFloat(m[4]);
+    for (const k of ["va", "vref", "bias"]) if (isNaN(s[k])) s[k] = null;
+    s.dac = m[4] ? 1 : s.dac;
+  } else if ((m = line.match(/^# LED on=(\d) mA=([\d.]+)(?: set=([\d.]+) max=([\d.]+))?/))) {
+    s.led = +m[1]; if (m[3]) { s.ledmA = +m[3]; s.ledmax = +m[4]; } else if (+m[2]) s.ledmA = +m[2];
+  }
+  else if ((m = line.match(/^# RANGES (.+)/))) s.ranges = m[1].split(",").map(Number);
+  else if ((m = line.match(/^# ADS1220 (OK|SPI FAILED) range=(\d+) auto=(\d) acq=(\d) .*avg=(\d+)/))) {
+    s.adc = m[1] === "OK" ? 1 : 0; s.r = +m[2]; s.auto = +m[3]; s.acq = +m[4]; s.navg = +m[5];
+  }
+  else if ((m = line.match(/^# BIAS locked: \S+ V \(target (\S+) V/))) { s.lock = 1; s.tgt = parseFloat(m[1]); s.dac = 1; }
+  else if ((m = line.match(/^# BIAS target (\S+) V/))) { s.tgt = parseFloat(m[1]); s.lock = /locked/.test(line) ? 1 : 0; s.dac = 1; }
+  else if ((m = line.match(/^# UV-Chem picoammeter firmware (\S+), device (\S+)/))) { s.fw = m[1]; d.name = m[2]; }
+  else if (/^# (ZERO ALL:|CAL zero:)/.test(line)) s.zero = 1;
+  else if (/^# (ZERO ALL done|ZERO ALL stopped|CAL zero done|CAL zero REFUSED|ZERO ALL cancelled)/.test(line)) s.zero = 0;
+  else if (/^# BN bias null/.test(line)) s.bn = 1;
+  else if (/^# BN (done|stopped)/.test(line)) s.bn = 0;
+  else if ((m = line.match(/offset ([-\d.]+) mV/)) && /^# (BN done|BIAS target|BIAS offset)/.test(line)) s.boff = parseFloat(m[1]);
+  scheduleRender();
+}
+
+// ===================================================================== log
+const LOG_MAX = 1500;
+function addLog(d, text, mine = false) {
+  d.log.push({ t: new Date(), text, mine });
+  if (d.log.length > LOG_MAX) d.log.splice(0, d.log.length - LOG_MAX);
+  if (d.id === current && !$('.view[data-view="console"]').hidden) renderLog(false, d.log[d.log.length - 1]);
+}
+function logHtml(e) {
+  if (!$("#logAux").checked && /^# AUX /.test(e.text)) return "";
+  const cls = e.mine ? "l-cmd" : /WARNING|LIMIT|REFUSED|FAILED|failed|refused|lost/.test(e.text) ? "l-bad"
+    : /^# AUX /.test(e.text) ? "l-aux" : /cancelled|stopped|could not|not connected/.test(e.text) ? "l-warn" : "";
+  const ts = e.t.toLocaleTimeString([], { hour12: false });
+  return `<span class="l-time">${ts}</span>  <span class="${cls}">${esc(e.text)}</span>\n`;
+}
+function renderLog(all, one) {
+  const el = $("#log"), d = current && devices.get(current);
+  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  if (all || !one) el.innerHTML = d ? d.log.map(logHtml).join("") : "";
+  else el.insertAdjacentHTML("beforeend", logHtml(one));
+  if (all || atEnd) el.scrollTop = el.scrollHeight;
+}
+
+// ===================================================================== rendering
+let renderQueued = false;
+function scheduleRender() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(render); } }
+function select(id) {
+  current = id; LS.set("device", id);
+  const d = dev(id); d.tOff = null;
+  renderLog(true); sendLive(); scheduleRender();
+}
+
+function render() {
+  renderQueued = false;
+  renderDevices();
+  const d = current ? devices.get(current) : null;
+  const s = d ? d.state : {};
+  // header
+  $("#devName").textContent = d ? (d.name || d.id) : "No instrument selected";
+  const meta = [];
+  if (d) {
+    if (s.fw) meta.push(`firmware ${s.fw}`);
+    if (s.up != null && d.online) meta.push(`running ${uptime(s.up)}`);
+    if (!d.online && d.seen) meta.push(`last heard ${ago(d.seen)}`);
+  }
+  $("#devMeta").textContent = meta.join(", ");
+  const flags = [];
+  if (d) {
+    flags.push(d.online ? `<span class="flag ok"><span class="dot on"></span>Online</span>` : `<span class="flag bad">Offline</span>`);
+    if (transport === "cloud" && s.ssid) flags.push(`<span class="flag">${esc(s.ssid)}${s.rssi != null ? `, ${s.rssi} dBm` : ""}</span>`);
+    if (transport === "ble") flags.push(`<span class="flag">Bluetooth</span>`);
+    if (transport === "usb") flags.push(`<span class="flag">USB</span>`);
+    if (s.zero) flags.push(`<span class="flag warn">Zeroing</span>`);
+    if (s.bn) flags.push(`<span class="flag warn">Nulling bias</span>`);
+    if (s.led) flags.push(`<span class="flag uv">UV LED on${s.ledmA != null ? `, ${s.ledmA.toFixed(1)} mA` : ""}</span>`);
+    if (s.adc === 0) flags.push(`<span class="flag bad">ADC not answering</span>`);
+    if (d.ota && d.ota.probation) flags.push(`<span class="flag warn">New firmware on trial</span>`);
+  }
+  $("#devFlags").innerHTML = flags.join("");
+
+  renderLive(d, s);
+  renderControl(d, s);
+  renderNetwork(d);
+  renderFirmware(d, s);
+  drawLive();
+}
+
+function renderDevices() {
+  const ul = $("#deviceList");
+  const list = [...devices.values()].filter(d => d.id !== "local" || transport !== "cloud").sort((a, b) => (b.online - a.online) || a.id.localeCompare(b.id));
+  $("#deviceEmpty").hidden = list.length > 0;
+  ul.innerHTML = list.map(d => {
+    const pA = d.state.pA;
+    const val = d.online ? (pA != null ? minus(siStr(pA * 1e-12, "A", 4)) : "online") : "offline";
+    return `<li><button type="button" data-dev="${esc(d.id)}" aria-pressed="${d.id === current}">
+      <span class="dot${d.online ? " on" : ""}"></span><span class="d-name">${esc(d.name || d.id)}</span><span class="d-val">${esc(val)}</span></button></li>`;
+  }).join("");
+}
+
+function rangeLabel(rf) { return minus(siStr(rf, "Ω", 3)).replace(/\.0+ /, " "); }
+function fsLabel(rf) { return "±" + siStr(ADC_FS / rf, "A", 3); }
+
+function renderLive(d, s) {
+  const pA = s.pA, el = $(".readout");
+  if (pA != null && isFinite(pA)) {
+    const [v, u] = si(pA * 1e-12, "A", 5);
+    $("#rdValue").textContent = minus(v); $("#rdUnit").textContent = u;
+  } else { $("#rdValue").textContent = "—"; $("#rdUnit").textContent = ""; }
+  el.classList.toggle("stale", !d || !d.online);
+  let sub = !d ? "Pick an instrument on the left." : !d.online ? "Instrument offline. The last reading is shown."
+    : s.zero ? "Zeroing: the input relay is open." : s.acq === 0 ? "Acquisition is stopped (a1 to restart)."
+    : transport === "cloud" && !d.samples.length ? "Waiting for the live stream (starts within a few seconds)." : "Sensor current, filtered.";
+  $("#rdSub").textContent = sub;
+
+  // range ladder: one rung per feedback resistor, the active one filled with |I| / full scale
+  const rs = s.ranges || [];
+  const lad = $("#ladder");
+  if (!rs.length) lad.innerHTML = `<p class="ladder-cap">Ranges appear when the instrument reports in.</p>`;
+  else {
+    const frac = pA != null ? Math.min(1, Math.abs(pA * 1e-12) * rs[s.r] / ADC_FS) : 0;
+    lad.innerHTML = `<p class="ladder-cap">${s.auto ? "Auto-range" : "Fixed range"}</p>` + rs.map((rf, i) =>
+      `<div class="rung${i === s.r ? " on" : ""}"><span class="rung-r">${rangeLabel(rf)}</span>
+       <span class="rung-bar"><i style="width:${i === s.r ? (frac * 100).toFixed(1) : 0}%"></i></span><span>${fsLabel(rf)}</span></div>`).join("");
+  }
+
+  $("#fBias").textContent = s.bias != null ? `${volts(s.bias)}${s.dac ? (s.lock ? " held" : " settling") : ""}` : "—";
+  $("#fVa").textContent = s.va != null || s.vref != null ? `${volts(s.va, 3)} / ${volts(s.vref, 3)}` : "—";
+  const R = resistance(s.bias, pA);
+  $("#fRes").textContent = R != null ? siStr(R, "Ω", 4) : "—";
+  $("#fLed").textContent = s.led == null ? "—" : s.led ? `On, ${s.ledmA ? s.ledmA.toFixed(1) : "?"} mA` : "Off";
+  $("#fAvg").textContent = s.navg ? `${s.navg} samples, ${(s.navg / 20).toFixed(2)} s` : "—";
+
+  const n = d ? d.samples.length : 0;
+  $("#chartNote").textContent = paused ? "Paused. New samples are not recorded." :
+    n ? `${n.toLocaleString()} samples in memory. Resistance is bias ÷ current, using the latest bias reading.` : "";
+}
+function resistance(bias, pA) {
+  if (bias == null || pA == null || !isFinite(bias) || !isFinite(pA) || Math.abs(pA) < 1e-3 || Math.abs(bias) < 1e-3) return null;
+  return Math.abs(bias / (pA * 1e-12));          // magnitude: the sign only says which way the current flows
+}
+
+function renderControl(d, s) {
+  $("#cBiasState").innerHTML = s.dac === 0 ? "No bias DAC found on the instrument." :
+    s.tgt != null ? `Target <b>${volts(s.tgt)}</b>, measured <b>${volts(s.bias)}</b>, ${s.lock ? "held" : "settling"}${s.boff != null && s.boff !== 0 ? `. Offset correction ${minus(s.boff.toFixed(1))} mV.` : "."}` : "—";
+  $("#cLedState").innerHTML = s.led == null ? "—" : s.led ? `<b>On</b>, ${s.ledmA != null ? s.ledmA.toFixed(2) : "?"} mA`
+    : `<b>Off</b>${s.ledmA != null ? `, set to ${s.ledmA.toFixed(2)} mA` : ""}`;
+  $("#ledLimit").textContent = s.ledmax ? `Current (mA, up to ${s.ledmax.toFixed(1)})` : "Current (mA)";
+  if (s.ledmax) $("#ledIn").max = s.ledmax;
+  const rs = s.ranges || [];
+  $("#cRangeState").innerHTML = rs.length ? `<b>${rangeLabel(rs[s.r])}</b> feedback, full scale ${fsLabel(rs[s.r])}, ${s.auto ? "auto-range on" : "fixed"}` : "—";
+  const rb = $("#rangeBtns");
+  const key = rs.join(",") + "|" + s.r + s.auto;
+  if (rb.dataset.key !== key) {
+    rb.dataset.key = key;
+    rb.innerHTML = rs.map((rf, i) => `<button type="button" class="btn${i === s.r && !s.auto ? " is-on" : ""}" data-cmd="r${i}" title="Full scale ${fsLabel(rf)}">${rangeLabel(rf)}</button>`).join("");
+  }
+  $("#cZeroState").textContent = s.zero ? "Zeroing now." : "Run with the sensor dark, or with nothing connected.";
+  const ai = $("#avgIn"); if (s.navg && document.activeElement !== ai && !ai.value) ai.placeholder = s.navg;
+}
+
+function bars(rssi) { const n = rssi == null ? 0 : rssi > -55 ? 4 : rssi > -65 ? 3 : rssi > -75 ? 2 : 1; return `<span class="bars" data-n="${n}" aria-label="${rssi == null ? "not in range" : rssi + " dBm"}"><i></i><i></i><i></i><i></i></span>`; }
+function renderNetwork(d) {
+  const w = d && d.wifi;
+  if (transport !== "cloud") {
+    $("#netNow").innerHTML = `<span class="sub">Over Bluetooth or USB the network list is printed in the console. Saving a network below still works.</span>`;
+    $("#savedList").innerHTML = `<li class="empty">Send <code>wifi</code> to list saved networks.</li>`;
+    $("#scanList").innerHTML = `<li class="empty">Send <code>wifi scan</code>, then <code>wifi</code>.</li>`;
+    return;
+  }
+  if (!w) {
+    $("#netNow").innerHTML = `<span class="sub">${d ? "Waiting for the instrument's network report." : "Pick an instrument."}</span>`;
+    $("#savedList").innerHTML = ""; $("#scanList").innerHTML = ""; return;
+  }
+  $("#netNow").innerHTML = w.cur
+    ? `<span class="big">${esc(w.cur)}</span><span class="sub">${w.rssi} dBm, ${esc(w.ip)}</span>`
+    : `<span class="big">Not connected</span><span class="sub">Looking for a saved network</span>`;
+  $("#savedList").innerHTML = w.saved.length ? w.saved.map(n => `<li>${bars(n.rssi)}
+      <span><span class="n-name">${esc(n.ssid)}</span><br><span class="n-sub">${n.ssid === w.cur ? "Connected" : n.rssi == null ? "Not in range" : "In range"}${n.eap ? ", university login" : ""}</span></span>
+      <span class="n-act">${n.ssid !== w.cur ? `<button class="btn btn-quiet" data-wuse="${esc(n.ssid)}" ${n.rssi == null ? "disabled" : ""}>Switch</button>` : ""}
+      <button class="btn btn-quiet" data-wdel="${esc(n.ssid)}">Forget</button></span></li>`).join("")
+    : `<li class="empty">No saved networks.</li>`;
+  const saved = new Set(w.saved.map(n => n.ssid));
+  const scan = w.scan.filter(n => !saved.has(n.ssid));
+  $("#scanList").innerHTML = scan.length ? scan.map(n => `<li>${bars(n.rssi)}
+      <span><span class="n-name">${esc(n.ssid)}</span><br><span class="n-sub">${n.eap ? "University login" : n.lock ? "Password" : "Open"}, ${n.rssi} dBm</span></span>
+      <span class="n-act"><button class="btn btn-quiet" data-wadd="${esc(n.ssid)}" data-eap="${n.eap ? 1 : 0}">Add</button></span></li>`).join("")
+    : `<li class="empty">${w.age == null ? "No scan yet." : "Nothing new in range."}</li>`;
+}
+
+let manifest = null;
+async function loadManifest() {
+  try { const r = await fetch("firmware/manifest.json", { cache: "no-store" }); if (r.ok) manifest = await r.json(); } catch {}
+  scheduleRender();
+}
+function renderFirmware(d, s) {
+  const o = d && d.ota;
+  $("#fwCur").textContent = (o && o.cur) || s.fw || "—";
+  const latest = (o && o.new) || (manifest && manifest.version) || "—";
+  $("#fwNew").textContent = latest;
+  const st = o ? o.st : null;
+  const txt = {
+    idle: "No update check yet.", checking: "Checking for new firmware.", uptodate: "This instrument runs the latest firmware.",
+    available: `Version ${o && o.new} is ready to install.`, downloading: `Downloading and checking, ${o && o.pct}%.`,
+    done: "Installed. The instrument is restarting.", error: `Update failed: ${o && o.err}`
+  }[st];
+  $("#fwState").textContent = transport !== "cloud" ? "Firmware updates need the cloud link (the instrument downloads over Wi-Fi). Over Bluetooth or USB you can still send ota commands from the console."
+    : !o ? "Waiting for the instrument's update report." : (o.probation ? "Running new firmware on trial. " : "") + (txt || "");
+  $("#fwProg").hidden = st !== "downloading"; $("#fwBar").style.width = (o && o.pct || 0) + "%";
+  $("#fwNotes").textContent = (o && o.notes) || (manifest && manifest.notes) || "";
+  $("#fwInstall").disabled = !(o && o.st === "available");
+}
+
+function uptime(s) { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`; }
+function ago(t) { const s = Math.round((Date.now() - t) / 1000); return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : new Date(t).toLocaleString(); }
+setInterval(() => {                                   // an instrument that stops talking is shown offline
+  for (const d of devices.values()) if (d.online && transport === "cloud" && d.seen && Date.now() - d.seen > 150000) d.online = false;   // unwatched boards report every 60 s
+  scheduleRender();
+}, 5000);
+
+// ===================================================================== charts
+function niceTicks(lo, hi, n = 5) {
+  if (!(hi > lo)) { const c = isFinite(lo) ? lo : 0, h = Math.abs(c) * 0.05 || 1e-15; lo = c - h; hi = c + h; }
+  const raw = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / mag;
+  const step = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * mag;
+  const t0 = Math.ceil(lo / step) * step, out = [];
+  for (let v = t0; v <= hi + step * 1e-6; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+  return { ticks: out, step };
+}
+function setupCanvas(cv) {
+  // the CSS height is fixed once from the HTML height attribute; the backing store is then scaled by the
+  // pixel ratio (reading the attribute again would read back the scaled size and grow the chart every frame)
+  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.dataset.h;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.height = h + "px"; }
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+// series: [{pts:[[t,y],...], color, band:[[t,lo,hi],...]}], x range [x0,x1], unit "A" | "Ω"
+function plot(cv, series, x0, x1, unit, xFmt, hover) {
+  if (!cv.clientWidth) return null;
+  const { g, w, h } = setupCanvas(cv);
+  const L = 74, R = 16, T = 14, B = 30, pw = w - L - R, ph = h - T - B;
+  let lo = Infinity, hi = -Infinity;
+  for (const s of series) {
+    for (const p of s.pts) if (p[0] >= x0 && p[1] != null && isFinite(p[1])) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+    if (s.band) for (const p of s.band) if (p[0] >= x0) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[2]); }
+  }
+  const font = `12px ${css("--font")}`;
+  g.font = font; g.fillStyle = css("--ink-3");
+  if (lo === Infinity) { g.textAlign = "center"; g.fillText("No data in this window yet", L + pw / 2, T + ph / 2); return null; }
+  const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.02 || 1e-15; lo -= pad; hi += pad;
+  const { ticks, step } = niceTicks(lo, hi, Math.max(3, Math.round(ph / 55)));
+  lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
+  const X = t => L + (t - x0) / (x1 - x0) * pw, Y = v => T + (1 - (v - lo) / (hi - lo)) * ph;
+  // grid + y labels
+  g.strokeStyle = css("--line"); g.lineWidth = 1; g.textAlign = "right"; g.textBaseline = "middle";
+  const [, uref] = si(Math.max(Math.abs(lo), Math.abs(hi)), unit);
+  const pre = PREFIX.find(p => p[1] + unit === uref) || [1, ""];
+  const dp = Math.max(0, -Math.floor(Math.log10(step / pre[0]) + 1e-9));
+  for (const v of ticks) {
+    const y = Math.round(Y(v)) + 0.5;
+    g.beginPath(); g.moveTo(L, y); g.lineTo(L + pw, y); g.stroke();
+    g.fillText(minus((v / pre[0]).toFixed(Math.min(dp, 6))) + " " + uref, L - 8, y);
+  }
+  if (lo < 0 && hi > 0) { g.strokeStyle = css("--ink-3"); g.beginPath(); g.moveTo(L, Math.round(Y(0)) + .5); g.lineTo(L + pw, Math.round(Y(0)) + .5); g.stroke(); }
+  // x labels
+  g.textAlign = "center"; g.textBaseline = "top"; g.fillStyle = css("--ink-3");
+  for (const [t, label] of xFmt(x0, x1)) { const x = X(t); if (x > L + 20 && x < L + pw - 10) g.fillText(label, x, T + ph + 9); }
+  // data
+  g.save(); g.beginPath(); g.rect(L, T, pw, ph); g.clip();
+  for (const s of series) {
+    if (s.band && s.band.length) {
+      g.fillStyle = s.bandColor; g.beginPath();
+      s.band.forEach((p, i) => i ? g.lineTo(X(p[0]), Y(p[2])) : g.moveTo(X(p[0]), Y(p[2])));
+      for (let i = s.band.length - 1; i >= 0; i--) g.lineTo(X(s.band[i][0]), Y(s.band[i][1]));
+      g.closePath(); g.fill();
+    }
+    g.strokeStyle = s.color; g.lineWidth = 1.6; g.lineJoin = "round"; g.beginPath();
+    let pen = false, lastT = null;
+    const gap = s.gap || Infinity;
+    // decimate to ~2 points per pixel column (min/max) so long windows stay fast
+    const cols = new Map();
+    for (const p of s.pts) {
+      if (p[0] < x0 - (x1 - x0) * 0.01 || p[1] == null || !isFinite(p[1])) { if (p[1] == null) pen = false; continue; }
+      const x = X(p[0]), y = Y(p[1]);
+      if (lastT != null && p[0] - lastT > gap) pen = false;
+      lastT = p[0];
+      const c = Math.round(x * 2);
+      if (cols.has(c) && pen) { const e = cols.get(c); if (y < e.min || y > e.max) { g.lineTo(x, y); e.min = Math.min(e.min, y); e.max = Math.max(e.max, y); } continue; }
+      cols.set(c, { min: y, max: y });
+      if (pen) g.lineTo(x, y); else { g.moveTo(x, y); pen = true; }
+    }
+    g.stroke();
+  }
+  g.restore();
+  // hover read-out
+  if (hover && hover.x >= L && hover.x <= L + pw && series[0].pts.length) {
+    const t = x0 + (hover.x - L) / pw * (x1 - x0);
+    let best = null, bd = Infinity;
+    for (const p of series[0].pts) { const dd = Math.abs(p[0] - t); if (dd < bd && p[1] != null) { bd = dd; best = p; } }
+    if (best && bd < (x1 - x0) * 0.03) {
+      const x = X(best[0]), y = Y(best[1]);
+      g.strokeStyle = css("--ink-3"); g.setLineDash([3, 3]); g.beginPath(); g.moveTo(x, T); g.lineTo(x, T + ph); g.stroke(); g.setLineDash([]);
+      g.fillStyle = series[0].color; g.beginPath(); g.arc(x, y, 3.5, 0, 7); g.fill();
+      const label = `${minus(siStr(best[1], unit, 5))}   ${hover.fmt(best[0])}`;
+      g.font = `600 12px ${css("--font")}`; const tw = g.measureText(label).width + 16;
+      const bx = Math.min(Math.max(x - tw / 2, L), L + pw - tw);
+      g.fillStyle = css("--ink"); g.beginPath(); g.roundRect ? g.roundRect(bx, T + 4, tw, 22, 4) : g.rect(bx, T + 4, tw, 22); g.fill();
+      g.fillStyle = "#fff"; g.textAlign = "left"; g.textBaseline = "middle"; g.fillText(label, bx + 8, T + 15);
+    }
+  }
+  return true;
+}
+
+// ---- live chart
+let plotMode = "i", winS = 120, paused = false, liveHover = null;
+function relTicks(x0, x1) {
+  const span = (x1 - x0) / 1000, step = span <= 40 ? 5 : span <= 150 ? 20 : span <= 700 ? 60 : 300, out = [];
+  for (let s = 0; s <= span; s += step) out.push([x1 - s * 1000, s === 0 ? "now" : s < 60 || step < 60 ? `−${s} s` : `−${s / 60} min`]);
+  return out;
+}
+function drawLive() {
+  const cv = $("#liveChart"); if (!cv || $('.view[data-view="live"]').hidden) return;
+  const d = current && devices.get(current);
+  const pts = d ? d.samples : [];
+  const x1 = paused && pts.length ? pts[pts.length - 1][0] : Date.now(), x0 = x1 - winS * 1000;
+  let series;
+  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 2000 }];
+  else { const b = d && d.state.bias; series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 2000 }]; }
+  const fmt = t => new Date(t).toLocaleTimeString([], { hour12: false });
+  plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", relTicks, liveHover && { x: liveHover, fmt });
+}
+setInterval(() => { if (!paused) drawLive(); }, 250);
+window.addEventListener("resize", () => { drawLive(); drawHist(); });
+
+// ---- history chart (ThingSpeak)
+let hist = null, histDays = 1, histHover = null;
+async function loadHistory() {
+  const ch = LS.get("tsChannel", CFG.thingspeak.channel), key = LS.get("tsKey", CFG.thingspeak.readKey);
+  $("#tsChannel").value = ch || ""; $("#tsKey").value = key || "";
+  const note = $("#histNote");
+  if (!ch) { hist = null; note.textContent = "Add the ThingSpeak channel below to see the long-term record."; $("#tsSettings").open = true; drawHist(); return; }
+  note.textContent = "Loading…";
+  try {
+    const u = new URL(`https://api.thingspeak.com/channels/${encodeURIComponent(ch)}/feeds.json`);
+    u.searchParams.set("days", histDays); u.searchParams.set("results", 8000); if (key) u.searchParams.set("api_key", key);
+    const r = await fetch(u); if (!r.ok) throw new Error(r.status === 400 || r.status === 401 ? "the channel is private: add its Read API key" : `ThingSpeak answered ${r.status}`);
+    const j = await r.json();
+    const rows = (j.feeds || []).map(f => ({ t: Date.parse(f.created_at), mean: +f.field1, sd: +f.field2, min: +f.field3, max: +f.field4,
+      range: f.field5 != null ? +f.field5 : null, va: num(f.field6), vref: num(f.field7), bias: num(f.field8) })).filter(x => isFinite(x.mean));
+    hist = { rows, name: j.channel && j.channel.name };
+    note.textContent = rows.length ? `${rows.length.toLocaleString()} summaries from ${j.channel && j.channel.name ? `“${j.channel.name}”` : "the channel"}. Line: mean current. Shaded: minimum to maximum in each period.`
+      : "No uploads in this period. Check that the instrument has a ThingSpeak write key (tskey).";
+  } catch (e) { hist = null; note.textContent = "Could not load the history: " + e.message + "."; }
+  drawHist();
+}
+const num = v => v == null || v === "" || v === "nan" ? null : +v;
+function clockTicks(x0, x1) {
+  const span = x1 - x0, H = 3600e3, steps = [5 * 60e3, 15 * 60e3, H, 3 * H, 6 * H, 12 * H, 24 * H, 2 * 24 * H, 7 * 24 * H];
+  const step = steps.find(s => span / s <= 7) || steps[steps.length - 1], out = [];
+  const tz = new Date().getTimezoneOffset() * 60e3;
+  for (let t = Math.ceil((x0 - tz) / step) * step + tz; t <= x1; t += step) {
+    const dd = new Date(t);
+    out.push([t, step >= 24 * H ? dd.toLocaleDateString([], { month: "short", day: "numeric" }) : dd.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })]);
+  }
+  return out;
+}
+function drawHist() {
+  const cv = $("#histChart"); if (!cv || $('.view[data-view="history"]').hidden) return;
+  const x1 = Date.now(), x0 = x1 - histDays * 864e5;
+  const rows = hist ? hist.rows : [];
+  plot(cv, [{ pts: rows.map(r => [r.t, r.mean * 1e-12]), band: rows.map(r => [r.t, r.min * 1e-12, r.max * 1e-12]),
+    color: css("--uv"), bandColor: "rgba(74,47,208,.14)", gap: 10 * 60e3 }], x0, x1, "A", clockTicks,
+    histHover && { x: histHover, fmt: t => new Date(t).toLocaleString([], { hour12: false }) });
+}
+
+function hoverOn(cv, set, redraw) {
+  cv.addEventListener("pointermove", e => { set(e.clientX - cv.getBoundingClientRect().left); redraw(); });
+  cv.addEventListener("pointerleave", () => { set(null); redraw(); });
+}
+hoverOn($("#liveChart"), v => liveHover = v, drawLive);
+hoverOn($("#histChart"), v => histHover = v, drawHist);
+
+function download(name, text) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+
+// ===================================================================== sign-in artwork: a photocurrent record (static)
+function drawArt() {
+  const cv = $("#artCanvas"); if (!cv || !cv.clientWidth) return;
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr; const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.strokeStyle = "rgba(255,255,255,.06)"; g.lineWidth = 1;
+  for (let y = h * 0.15; y < h; y += h * 0.14) { g.beginPath(); g.moveTo(0, Math.round(y) + .5); g.lineTo(w, Math.round(y) + .5); g.stroke(); }
+  // LED on/off cycles: exponential rise and decay of the sensor current, with a little noise
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5;
+  const base = h * 0.72, amp = h * 0.38, pts = [];
+  const period = w / 3.2;
+  let v = 0;
+  for (let x = 0; x <= w; x += 2) {
+    const ph = (x % period) / period, on = ph > 0.18 && ph < 0.62;
+    v += ((on ? 1 : 0) - v) * (on ? 0.045 : 0.03);
+    pts.push([x, base - v * amp + rnd() * 3]);
+  }
+  g.strokeStyle = "#9d8cff"; g.lineWidth = 2; g.lineJoin = "round"; g.beginPath();
+  pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.stroke();
+  g.fillStyle = "rgba(157,140,255,.10)"; g.beginPath(); g.moveTo(0, h);
+  pts.forEach(p => g.lineTo(p[0], p[1])); g.lineTo(w, h); g.closePath(); g.fill();
+  g.fillStyle = "rgba(255,255,255,.55)"; g.font = `13px ${css("--font")}`;
+  g.fillText("Photocurrent, UV LED switched on and off", 28, h - 28);
+}
+window.addEventListener("resize", () => { if (!$("#signin").hidden) drawArt(); });
+
+// ===================================================================== events
+$("#signinForm").addEventListener("submit", e => {
+  e.preventDefault();
+  const host = (CFG.broker || $("#inHost").value).trim().replace(/^wss?:\/\//, "").replace(/[:/].*$/, "");
+  if (!host) { const er = $("#signinError"); er.textContent = "Enter the broker address."; er.hidden = false; return; }
+  cloudConnect(host, $("#inUser").value.trim(), $("#inPass").value, $("#inRemember").checked);
+});
+$("#localBle").addEventListener("click", bleConnect);
+$("#localUsb").addEventListener("click", usbConnect);
+$("#signOut").addEventListener("click", async () => {
+  if (transport === "cloud") { LS.del("pass"); SS.del("pass"); if (client) client.end(true); client = null; }
+  if (transport === "ble" && ble) { try { ble.device.gatt.disconnect(); } catch {} ble = null; }
+  if (transport === "usb" && usb) { try { usb.writer.releaseLock(); await usb.port.close(); } catch {} usb = null; }
+  transport = null; devices.clear(); current = null;
+  $("#signOut").textContent = "Sign out"; $("#inPass").value = "";
+  signedIn(false);
+});
+
+$("#deviceList").addEventListener("click", e => { const b = e.target.closest("[data-dev]"); if (b) select(b.dataset.dev); });
+
+document.addEventListener("click", async e => {             // any button with data-cmd sends that command
+  const b = e.target.closest("[data-cmd]"); if (!b || b.disabled) return;
+  if (b.dataset.confirm && !(await confirmBox(b.dataset.confirm))) return;
+  if (await send(b.dataset.cmd)) toast(`Sent: ${b.dataset.cmd}`, 1800);
+});
+
+$$("[data-plot]").forEach(b => b.addEventListener("click", () => { plotMode = b.dataset.plot; $$("[data-plot]").forEach(x => x.classList.toggle("seg-on", x === b)); drawLive(); }));
+$$("[data-win]").forEach(b => b.addEventListener("click", () => { winS = +b.dataset.win; $$("[data-win]").forEach(x => x.classList.toggle("seg-on", x === b)); drawLive(); }));
+$("#chartPause").addEventListener("click", e => { paused = !paused; e.target.textContent = paused ? "Resume" : "Pause"; scheduleRender(); drawLive(); });
+$("#chartClear").addEventListener("click", () => { const d = current && devices.get(current); if (d) d.samples = []; drawLive(); scheduleRender(); });
+$("#chartCsv").addEventListener("click", () => {
+  const d = current && devices.get(current); if (!d || !d.samples.length) { toast("No samples to save yet."); return; }
+  download(`${d.id}-live-${stamp()}.csv`, "time_iso,current_pA,range\n" + d.samples.map(p => `${new Date(p[0]).toISOString()},${p[1]},${p[2]}`).join("\n"));
+});
+
+$$("[data-days]").forEach(b => b.addEventListener("click", () => { histDays = +b.dataset.days; $$("[data-days]").forEach(x => x.classList.toggle("seg-on", x === b)); loadHistory(); }));
+$("#histReload").addEventListener("click", loadHistory);
+$("#histCsv").addEventListener("click", () => {
+  if (!hist || !hist.rows.length) { toast("No history loaded."); return; }
+  download(`history-${stamp()}.csv`, "time_iso,mean_pA,sd_pA,min_pA,max_pA,range,va_V,vref_V,bias_V\n" +
+    hist.rows.map(r => [new Date(r.t).toISOString(), r.mean, r.sd, r.min, r.max, r.range, r.va, r.vref, r.bias].join(",")).join("\n"));
+});
+$("#tsForm").addEventListener("submit", e => { e.preventDefault(); LS.set("tsChannel", $("#tsChannel").value.trim()); LS.set("tsKey", $("#tsKey").value.trim()); loadHistory(); });
+
+$("#biasForm").addEventListener("submit", async e => {
+  e.preventDefault(); const v = parseFloat($("#biasIn").value);
+  if (!(v >= 0 && v <= 4)) { toast("Bias must be between 0 and 4 V."); return; }
+  if (await send("b" + v.toFixed(4))) { toast(`Bias set to ${v.toFixed(3)} V. It settles in a few seconds.`); $("#biasIn").value = ""; }
+});
+$("#ledForm").addEventListener("submit", async e => {
+  e.preventDefault(); const v = parseFloat($("#ledIn").value), d = current && devices.get(current), max = d && d.state.ledmax;
+  if (!(v > 0)) { toast("Enter the LED current in mA."); return; }
+  if (max && v > max) { toast(`The maximum is ${max.toFixed(1)} mA on this instrument.`); return; }
+  if (await send("led " + v.toFixed(2))) { toast(`UV LED on at ${v.toFixed(2)} mA.`); $("#ledIn").value = ""; }
+});
+$("#avgForm").addEventListener("submit", e => { e.preventDefault(); const n = parseInt($("#avgIn").value, 10); if (n >= 1 && n <= 64) send("n" + n).then(ok => ok && ($("#avgIn").value = "")); else toast("Choose 1 to 64 samples."); });
+$("#gainForm").addEventListener("submit", async e => {
+  e.preventDefault(); const v = parseFloat($("#gainIn").value); if (!v) { toast("Enter the known current in pA."); return; }
+  if (await confirmBox(`Calibrate the gain of this range to ${v} pA? Keep that current steady for 5 s.`, "Calibrate")) send("c" + v);
+});
+$("#vaForm").addEventListener("submit", async e => {
+  e.preventDefault(); const v = parseFloat($("#vaIn").value); if (!(v > 0.2)) { toast("Enter the Va reading from your meter (above 0.2 V)."); return; }
+  send("v" + v.toFixed(4));
+});
+
+// Wi-Fi
+let secMode = "psk";
+$$("[data-sec]").forEach(b => b.addEventListener("click", () => { secMode = b.dataset.sec; $$("[data-sec]").forEach(x => x.classList.toggle("seg-on", x === b)); $$(".eap-only").forEach(x => x.hidden = secMode !== "eap"); }));
+$("#addNetForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const ssid = $("#anSsid").value.trim(), pass = $("#anPass").value, user = $("#anUser").value.trim(), ident = $("#anIdent").value.trim();
+  if (!ssid) return;
+  if ([ssid, pass, user, ident].some(x => x.includes("|"))) { toast("Names and passwords cannot contain the | character."); return; }
+  if (secMode === "psk" && pass && pass.length < 8) { toast("Wi-Fi passwords are at least 8 characters."); return; }
+  if (secMode === "eap" && (!user || !pass)) { toast("A university login needs a username and a password."); return; }
+  const cmd = secMode === "eap" ? `wifi eap ${ssid}|${user}|${pass}${ident ? "|" + ident : ""}` : `wifi add ${ssid}|${pass}`;
+  if (!(await send(cmd))) return;
+  if ($("#anUse").checked && secMode === "psk") await send(`wifi use ${ssid}`);
+  toast(`Saved “${ssid}”.${$("#anUse").checked ? " The instrument is switching to it." : ""}`);
+  e.target.reset(); $("#anUse").checked = true;
+});
+$("#scanBtn").addEventListener("click", () => send("wifi scan"));
+document.addEventListener("click", async e => {
+  const u = e.target.closest("[data-wuse]"), d = e.target.closest("[data-wdel]"), a = e.target.closest("[data-wadd]");
+  if (u) { if (await confirmBox(`Move the instrument to “${u.dataset.wuse}”? If it cannot join, it returns to the current network.`, "Switch")) send(`wifi use ${u.dataset.wuse}`); }
+  if (d) {
+    const cur = current && devices.get(current) && devices.get(current).wifi && devices.get(current).wifi.cur === d.dataset.wdel;
+    if (await confirmBox(cur ? `Forget “${d.dataset.wdel}”? The instrument is on this network now and will move to another saved one. If none is in range, it goes offline until you add one over Bluetooth, USB or the setup hotspot.` : `Forget “${d.dataset.wdel}”?`, "Forget")) send(`wifi del ${d.dataset.wdel}`);
+  }
+  if (a) {
+    $("#anSsid").value = a.dataset.wadd; $$("[data-sec]")[a.dataset.eap === "1" ? 1 : 0].click();
+    $("#anPass").focus(); $(".net-add").scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+});
+
+// console
+const hist2 = LS.get("hist", []); let hIdx = hist2.length;
+$("#cmdForm").addEventListener("submit", async e => {
+  e.preventDefault(); const inp = $("#cmdIn"), v = inp.value.trim(); if (!v) return;
+  if (await send(v)) { if (hist2[hist2.length - 1] !== v) hist2.push(v); if (hist2.length > 100) hist2.shift(); LS.set("hist", hist2); hIdx = hist2.length; inp.value = ""; }
+});
+$("#cmdIn").addEventListener("keydown", e => {
+  if (e.key === "ArrowUp" && hIdx > 0) { e.preventDefault(); e.target.value = hist2[--hIdx]; }
+  if (e.key === "ArrowDown") { e.preventDefault(); hIdx = Math.min(hist2.length, hIdx + 1); e.target.value = hist2[hIdx] || ""; }
+});
+$("#logClear").addEventListener("click", () => { const d = current && devices.get(current); if (d) d.log = []; renderLog(true); });
+$("#logAux").addEventListener("change", () => renderLog(true));
+
+// ===================================================================== start
+(function start() {
+  if (CFG.broker) $("#hostField").hidden = true;
+  $("#inHost").value = LS.get("host", "");
+  $("#inUser").value = LS.get("user", "");
+  const saved = LS.get("pass", null) || SS.get("pass");
+  const host = CFG.broker || LS.get("host", "");
+  const wanted = LS.get("device", null); if (wanted) current = null;
+  $("#signin").hidden = false; drawArt();
+  if (saved && host && LS.get("user", "")) { $("#inPass").value = saved; $("#inRemember").checked = !!LS.get("pass", null); cloudConnect(host, LS.get("user", ""), saved, !!LS.get("pass", null)); }
+  // re-select the instrument used last time once it reports in
+  if (wanted) {
+    const t = setInterval(() => { if (devices.has(wanted)) { select(wanted); clearInterval(t); } }, 300);
+    setTimeout(() => clearInterval(t), 15000);
+  }
+})();
+})();

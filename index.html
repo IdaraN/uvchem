@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UV-Chem Sensor Network</title>
+<meta name="description" content="Live readout and control for the lab's UV gas-sensor picoammeters.">
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+
+<!-- ============================== sign in ============================== -->
+<main id="signin" class="signin" hidden>
+  <div class="signin-panel">
+    <div class="brand brand-lg">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><use href="#mark"/></svg>
+      <span class="site-name">UV-Chem Sensor Network</span>
+    </div>
+    <p class="signin-lede">Live readings, control and firmware updates for the lab's picoammeter nodes.</p>
+
+    <form id="signinForm" class="form" autocomplete="on">
+      <label class="field" id="hostField">
+        <span>Broker address</span>
+        <input name="host" id="inHost" placeholder="x1a2b3c4.ala.us-east-1.emqxsl.com" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Username</span>
+        <input name="username" id="inUser" autocomplete="username" spellcheck="false" required>
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input name="password" id="inPass" type="password" autocomplete="current-password" required>
+      </label>
+      <label class="check"><input type="checkbox" id="inRemember"> Keep me signed in on this computer</label>
+      <p id="signinError" class="form-error" role="alert" hidden></p>
+      <button class="btn btn-primary btn-wide" id="signinBtn" type="submit">Sign in</button>
+    </form>
+
+    <div class="signin-alt">
+      <p>Next to the instrument? Connect without the internet:</p>
+      <div class="row">
+        <button class="btn" id="localBle" type="button">Bluetooth</button>
+        <button class="btn" id="localUsb" type="button">USB cable</button>
+      </div>
+    </div>
+  </div>
+  <figure class="signin-art" aria-hidden="true">
+    <canvas id="artCanvas"></canvas>
+  </figure>
+</main>
+
+<!-- ============================== app ============================== -->
+<div id="app" class="app" hidden>
+  <aside class="rail">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><use href="#mark"/></svg>
+      <span class="site-name">UV-Chem Sensor Network</span>
+    </div>
+
+    <nav class="nav" aria-label="Sections">
+      <a href="#live" data-view="live">Live</a>
+      <a href="#history" data-view="history">History</a>
+      <a href="#control" data-view="control">Control</a>
+      <a href="#network" data-view="network">Wi-Fi</a>
+      <a href="#firmware" data-view="firmware">Firmware</a>
+      <a href="#console" data-view="console">Console</a>
+    </nav>
+
+    <section class="devices" aria-labelledby="devHead">
+      <h2 id="devHead" class="rail-head">Instruments</h2>
+      <ul id="deviceList" class="device-list"></ul>
+      <p id="deviceEmpty" class="rail-note">No instrument has reported yet. Power one up with the live link set (<code>mqtt</code> command).</p>
+    </section>
+
+    <div class="rail-foot">
+      <span id="linkState" class="link-state">Connecting</span>
+      <button class="btn btn-quiet" id="signOut" type="button">Sign out</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-id">
+        <h1 id="devName">No instrument selected</h1>
+        <p id="devMeta" class="meta"></p>
+      </div>
+      <div class="topbar-flags" id="devFlags"></div>
+    </header>
+
+    <!-- ---------- live ---------- -->
+    <section class="view" data-view="live" aria-label="Live">
+      <div class="readout-wrap">
+        <div class="readout">
+          <output id="rdValue" class="rd-value">—</output>
+          <span id="rdUnit" class="rd-unit"></span>
+          <p id="rdSub" class="rd-sub">Waiting for data</p>
+        </div>
+        <div class="ladder" id="ladder" aria-label="Measurement range"></div>
+      </div>
+
+      <dl class="facts" id="facts">
+        <div><dt>Sensor bias</dt><dd id="fBias">—</dd></div>
+        <div><dt>Va / VREF</dt><dd id="fVa">—</dd></div>
+        <div><dt>Resistance</dt><dd id="fRes">—</dd></div>
+        <div><dt>UV LED</dt><dd id="fLed">—</dd></div>
+        <div><dt>Averaging</dt><dd id="fAvg">—</dd></div>
+      </dl>
+
+      <div class="chart-block">
+        <div class="chart-bar">
+          <div class="seg" role="group" aria-label="Plot">
+            <button type="button" class="seg-on" data-plot="i">Current</button>
+            <button type="button" data-plot="r">Resistance</button>
+          </div>
+          <div class="seg" role="group" aria-label="Time window">
+            <button type="button" data-win="30">30 s</button>
+            <button type="button" class="seg-on" data-win="120">2 min</button>
+            <button type="button" data-win="600">10 min</button>
+          </div>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-quiet" id="chartPause">Pause</button>
+          <button type="button" class="btn btn-quiet" id="chartCsv">Save CSV</button>
+          <button type="button" class="btn btn-quiet" id="chartClear">Clear</button>
+        </div>
+        <canvas id="liveChart" class="chart" height="320"></canvas>
+        <p class="chart-note" id="chartNote"></p>
+      </div>
+    </section>
+
+    <!-- ---------- history ---------- -->
+    <section class="view" data-view="history" aria-label="History" hidden>
+      <div class="chart-block">
+        <div class="chart-bar">
+          <div class="seg" role="group" aria-label="Period">
+            <button type="button" data-days="0.25">6 h</button>
+            <button type="button" class="seg-on" data-days="1">24 h</button>
+            <button type="button" data-days="7">7 days</button>
+            <button type="button" data-days="30">30 days</button>
+          </div>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-quiet" id="histReload">Reload</button>
+          <button type="button" class="btn btn-quiet" id="histCsv">Save CSV</button>
+        </div>
+        <canvas id="histChart" class="chart" height="340"></canvas>
+        <p class="chart-note" id="histNote"></p>
+      </div>
+      <details class="panel-details" id="tsSettings">
+        <summary>History source</summary>
+        <form class="form form-inline" id="tsForm">
+          <label class="field"><span>ThingSpeak channel ID</span><input id="tsChannel" inputmode="numeric"></label>
+          <label class="field"><span>Read API key (private channels)</span><input id="tsKey" spellcheck="false"></label>
+          <button class="btn" type="submit">Use this channel</button>
+        </form>
+        <p class="hint">The instrument uploads a summary every 20 s: mean, spread, minimum and maximum current, range, Va, VREF and bias. Set its write key with <code>tskey &lt;key&gt;</code>.</p>
+      </details>
+    </section>
+
+    <!-- ---------- control ---------- -->
+    <section class="view" data-view="control" aria-label="Control" hidden>
+      <div class="ctl-grid">
+        <section class="ctl">
+          <h2>Sensor bias</h2>
+          <p class="ctl-state" id="cBiasState">—</p>
+          <form class="form form-inline" id="biasForm">
+            <label class="field field-num"><span>New bias (V)</span><input id="biasIn" type="number" min="0" max="4" step="0.001" inputmode="decimal"></label>
+            <button class="btn btn-primary" type="submit">Set bias</button>
+          </form>
+          <div class="row">
+            <button class="btn" type="button" data-cmd="bn" data-confirm="Null the bias offset? Keep the sensor dark and connected. Auto-range turns off for ~25 s.">Null bias offset</button>
+            <button class="btn btn-quiet" type="button" data-cmd="bn clear">Clear offset</button>
+          </div>
+          <p class="hint">Null bias offset finds the setting where the dark sensor carries no current and measures every bias from there.</p>
+        </section>
+
+        <section class="ctl">
+          <h2>UV LED</h2>
+          <p class="ctl-state" id="cLedState">—</p>
+          <form class="form form-inline" id="ledForm">
+            <label class="field field-num"><span id="ledLimit">Current (mA)</span><input id="ledIn" type="number" min="0.1" step="0.1" inputmode="decimal"></label>
+            <button class="btn btn-primary" type="submit">Set and turn on</button>
+          </form>
+          <div class="row">
+            <button class="btn" type="button" data-cmd="led1">Turn on</button>
+            <button class="btn" type="button" data-cmd="led0">Turn off</button>
+          </div>
+          <p class="hint">270–275 nm. Do not look at the LED while it is on. The current is held constant; the LED's voltage follows from it.</p>
+        </section>
+
+
+
+
+
+        <section class="ctl">
+          <h2>Zero</h2>
+          <p class="ctl-state" id="cZeroState">—</p>
+          <div class="row">
+            <button class="btn" type="button" data-cmd="z">Zero this range</button>
+            <button class="btn" type="button" data-cmd="Z" data-confirm="Zero every range? This takes about 30 s. The input relay opens, so the sensor can stay connected.">Zero all ranges</button>
+          </div>
+          <p class="hint">The input relay opens while zeroing, so the sensor can stay connected.</p>
+        </section>
+
+        <section class="ctl ctl-wide">
+          <h2>Range</h2>
+          <p class="ctl-state" id="cRangeState">—</p>
+          <div class="row" id="rangeBtns"></div>
+          <div class="row">
+            <button class="btn" type="button" data-cmd="m1">Auto-range</button>
+          </div>
+        </section>
+
+        <section class="ctl">
+          <h2>Averaging</h2>
+          <form class="form form-inline" id="avgForm">
+            <label class="field field-num"><span>Samples (1–64, 20 per second)</span><input id="avgIn" type="number" min="1" max="64" step="1"></label>
+            <button class="btn" type="submit">Apply</button>
+          </form>
+        </section>
+
+        <section class="ctl">
+          <h2>Calibrate</h2>
+          <form class="form form-inline" id="gainForm">
+            <label class="field field-num"><span>Known current (pA)</span><input id="gainIn" type="number" step="any"></label>
+            <button class="btn" type="submit">Calibrate gain</button>
+          </form>
+          <form class="form form-inline" id="vaForm">
+            <label class="field field-num"><span>Va on your meter (V)</span><input id="vaIn" type="number" step="0.0001"></label>
+            <button class="btn" type="submit">Trim Va</button>
+          </form>
+        </section>
+
+        <section class="ctl ctl-wide">
+          <h2>Instrument</h2>
+          <div class="row">
+            <button class="btn" type="button" data-cmd="s">Print status</button>
+            <button class="btn" type="button" data-cmd="reboot" data-confirm="Restart the instrument? Measurements stop for about 10 s, then a zero runs.">Restart</button>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ---------- Wi-Fi ---------- -->
+    <section class="view" data-view="network" aria-label="Wi-Fi" hidden>
+      <div class="net-now" id="netNow">—</div>
+      <div class="net-cols">
+        <section>
+          <h2>Saved networks</h2>
+          <p class="hint">The instrument joins the strongest saved network it can see, and moves to the next one if it drops.</p>
+          <ul class="net-list" id="savedList"></ul>
+        </section>
+        <section>
+          <div class="h2-row"><h2>In range</h2><button class="btn btn-quiet" type="button" id="scanBtn">Scan again</button></div>
+          <ul class="net-list" id="scanList"></ul>
+        </section>
+      </div>
+      <section class="net-add">
+        <h2>Add a network</h2>
+        <form class="form" id="addNetForm" autocomplete="off">
+          <div class="seg" role="group" aria-label="Security">
+            <button type="button" class="seg-on" data-sec="psk">Password (WPA2)</button>
+            <button type="button" data-sec="eap">University login (eduroam)</button>
+          </div>
+          <div class="form-cols">
+            <label class="field"><span>Network name</span><input id="anSsid" required spellcheck="false"></label>
+            <label class="field eap-only" hidden><span>Username</span><input id="anUser" spellcheck="false"></label>
+            <label class="field"><span>Password</span><input id="anPass" type="password"></label>
+            <label class="field eap-only" hidden><span>Outer identity (optional)</span><input id="anIdent" spellcheck="false"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="anUse" checked> Switch to it now</label>
+          <button class="btn btn-primary" type="submit">Save network</button>
+          <p class="hint">If the instrument cannot join, it stays on its current network. The password travels encrypted and is stored only on the instrument.</p>
+        </form>
+      </section>
+    </section>
+
+    <!-- ---------- firmware ---------- -->
+    <section class="view" data-view="firmware" aria-label="Firmware" hidden>
+      <div class="fw">
+        <div class="fw-versions">
+          <div><span class="fw-label">Installed</span><span class="fw-ver" id="fwCur">—</span></div>
+          <div><span class="fw-label">Latest published</span><span class="fw-ver" id="fwNew">—</span></div>
+        </div>
+        <p id="fwState" class="fw-state">—</p>
+        <div class="progress" id="fwProg" hidden><div id="fwBar"></div></div>
+        <div id="fwNotes" class="fw-notes"></div>
+        <div class="row">
+          <button class="btn" type="button" data-cmd="ota check">Check for update</button>
+          <button class="btn btn-primary" type="button" id="fwInstall" data-cmd="ota install" data-confirm="Install the new firmware? The instrument downloads it, checks it, restarts and keeps measuring after about 15 s. If it does not work it goes back to this version by itself.">Install update</button>
+          <button class="btn btn-quiet" type="button" data-cmd="ota rollback" data-confirm="Go back to the previous firmware? The instrument restarts.">Go back to previous version</button>
+        </div>
+        <p class="hint">New firmware is kept only after it has measured for a minute and reached the cloud. Otherwise the instrument restores the previous version.</p>
+      </div>
+    </section>
+
+    <!-- ---------- console ---------- -->
+    <section class="view" data-view="console" aria-label="Console" hidden>
+      <div class="console">
+        <div class="console-bar">
+          <label class="check"><input type="checkbox" id="logAux" checked> Show bias measurements</label>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-quiet" id="logClear">Clear</button>
+        </div>
+        <pre id="log" class="log" aria-live="polite"></pre>
+        <form id="cmdForm" class="cmd">
+          <label class="sr" for="cmdIn">Command</label>
+          <input id="cmdIn" placeholder="Type a command, e.g. s, b0.25, wifi, ota" autocomplete="off" spellcheck="false">
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+
+<dialog id="confirmDlg" class="dlg">
+  <form method="dialog">
+    <p id="confirmText"></p>
+    <div class="row row-end">
+      <button class="btn" value="no">Cancel</button>
+      <button class="btn btn-primary" value="yes" id="confirmYes">Continue</button>
+    </div>
+  </form>
+</dialog>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="mark" viewBox="0 0 32 32">
+    <rect x="1" y="1" width="30" height="30" rx="7" fill="var(--uv)"/>
+    <path d="M6 21c3 0 3-10 6-10s3 10 6 10 3-10 6-10 2 5 2 5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+  </symbol>
+</svg>
+
+<script src="config.js"></script>
+<script src="vendor/mqtt.min.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "version": "10.0.0",
+  "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.0.0.bin",
+  "sha256": "",
+  "size": 0,
+  "notes": "First cloud release: live control, multiple Wi-Fi networks, remote updates, bias null.",
+  "base_url": "https://IdaraN.github.io/uvchem/firmware/"
+}
