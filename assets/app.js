@@ -5,6 +5,7 @@
      USB        Web Serial, the "D,..." and "# ..." lines                                              */
 (() => {
 "use strict";
+const SITE_VERSION = "20261202b";      // must match the ?v= in index.html; shown at the bottom of the left column
 
 const CFG = Object.assign({ broker: "", wsPort: 8084, wsPath: "/mqtt", topicPrefix: "uvchem",
   thingspeak: { channel: "", readKey: "" }, siteName: "UV-Chem Sensor Network", labName: "" }, window.UVCHEM_CONFIG || {});
@@ -174,7 +175,7 @@ function onMessage(topic, buf, packet) {
   else if (leaf === "wifi") { try { d.wifi = JSON.parse(s); } catch {} }
   else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
   else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} updatePresence(d); return; }
-  else if (leaf === "fill") { try { addFill(d, JSON.parse(s).s); } catch {} return; }
+  else if (leaf === "fill") { try { const m = JSON.parse(s); addFill(d, m.s || [], m.done); } catch {} return; }
   else if (leaf === "log") { addLog(d, s); if (!stored) parseStatusLine(d, s); }
   updatePresence(d);
   if (!current && (d.online || d.checking)) select(d.id);
@@ -188,12 +189,17 @@ function addBatch(d, rows) {
   // seen (the true offset plus the smallest delay) and only creeps up slowly for clock drift. The old rule
   // re-anchored on any batch more than 3 s late, which shifted every later point and left a gap in the chart.
   const off = now - last;
-  if (d.tOff == null || Math.abs(off - d.tOff) > 60000) d.tOff = off;        // first batch, or the board restarted
-  else if (off < d.tOff) d.tOff = off;                                       // a faster path: trust it
+  // A faster path pulls tOff down, but by at most 15 ms per batch: a sudden jump moved every later point
+  // back in time, so the trace folded over itself or broke. Points still "ahead" of the wall clock are handled
+  // by drawing the chart's right edge at the newest point (drawLive).
+  const restarted = d.lastMs != null && last < d.lastMs - 5000;
+  if (d.tOff == null || restarted || Math.abs(off - d.tOff) > 60000) { d.tOff = off; d.holes = []; d.lastMs = null; }
+  else if (off < d.tOff) d.tOff -= Math.min(d.tOff - off, 15);
   else d.tOff += Math.min(off - d.tOff, 2);                                  // drift: at most 2 ms per batch
-  // a hole since the previous batch (link stalled or reconnected): ask the board for the missing samples
+  // a hole since the previous batch (link stalled, or the board skipped sending while the link was backed up):
+  // remember it and ask the board for the missing samples
   const first = rows[0][0];
-  if (d.lastMs != null && first - d.lastMs > 600 && first - d.lastMs < 600000) requestFill(d, d.lastMs, first);
+  if (d.lastMs != null && first - d.lastMs > 600 && first - d.lastMs < 600000) addHole(d, d.lastMs, first);
   for (const [ms, pA, r] of rows) pushSample(d, ms + d.tOff, pA, r);
   d.lastMs = last;
   d.state.pA = rows[rows.length - 1][1]; d.state.r = rows[rows.length - 1][2];
@@ -201,14 +207,26 @@ function addBatch(d, rows) {
 }
 // The board keeps its last 10 minutes of samples; "fill <from> <to>" (board milliseconds) sends a hole's samples
 // back on the topic "fill", and they are merged into the chart where they belong.
-function requestFill(d, from, to) {
-  if (transport !== "cloud" || !client || !client.connected || paused) return;
-  from = Math.max(from, to - 150000);                     // the board sends at most 2.5 min per request
-  if (d.fillUntil && Date.now() < d.fillUntil) { d.fillQueue = [from, to]; return; }   // one request at a time
-  d.fillUntil = Date.now() + 8000;
-  client.publish(`${P}/${d.id}/cmd`, `fill ${from} ${to}`, { qos: 0 });
+// Holes are kept in a list (board milliseconds) and asked for one at a time; a hole whose reply never comes
+// is asked for again (up to 4 times), so a lost reply no longer leaves a permanent gap.
+function addHole(d, from, to) {
+  d.holes = d.holes || [];
+  for (let a = Math.max(from, to - 600000); a < to; a += 150000)   // the board sends at most 2.5 min per request
+    d.holes.push({ from: a, to: Math.min(a + 150000, to), tries: 0 });
+  nextFill(d);
 }
-function addFill(d, rows) {
+function nextFill(d) {
+  if (transport !== "cloud" || !client || !client.connected || paused || !d.holes || !d.holes.length) return;
+  if (d.fillUntil && Date.now() < d.fillUntil) return;                  // one request at a time
+  const h = d.holes[0];
+  if (h.tries >= 4 || h.to < (d.lastMs || 0) - 590000) { d.holes.shift(); return nextFill(d); }   // gone from the board
+  h.tries++; d.fillUntil = Date.now() + 8000; d.fillHole = h;
+  client.publish(`${P}/${d.id}/cmd`, `fill ${h.from} ${h.to}`, { qos: 1 });
+}
+setInterval(() => { for (const d of devices.values()) nextFill(d); }, 2000);
+function addFill(d, rows, done) {
+  const h = d.fillHole;
+  if (done != null && h && done === h.to && !rows.length) { d.holes = (d.holes || []).filter(x => x !== h); d.fillHole = null; d.fillUntil = 0; return; }
   if (!Array.isArray(rows) || !rows.length || d.tOff == null || paused) return;
   const add = rows.map(([ms, pA, r]) => [ms + d.tOff, pA, r]);
   const out = [], a = d.samples; let i = 0, j = 0;
@@ -217,8 +235,10 @@ function addFill(d, rows) {
     if (!out.length || next[0] - out[out.length - 1][0] > 20) out.push(next);
   }
   d.samples = out.length > MAX_POINTS ? out.slice(out.length - MAX_POINTS) : out;
-  d.fillUntil = Date.now() + 400;                          // more pieces may follow; then allow the next request
-  if (d.fillQueue) { const q = d.fillQueue; d.fillQueue = null; setTimeout(() => requestFill(d, q[0], q[1]), 1500); }
+  const lastRow = rows[rows.length - 1][0];
+  if (h && (done === h.to || lastRow >= h.to - 120)) {                        // this hole is complete
+    d.holes = (d.holes || []).filter(x => x !== h); d.fillHole = null; d.fillUntil = 0;
+  } else d.fillUntil = Date.now() + 3000;                  // more pieces on the way
 }
 function pushSample(d, t, pA, r) {
   if (paused && d.id === current) return;
@@ -675,21 +695,31 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
       g.closePath(); g.fill();
     }
     g.strokeStyle = s.color; g.lineWidth = 1.6; g.lineJoin = "round"; g.beginPath();
-    let pen = false, lastT = null;
-    const gap = s.gap || Infinity;
+    let pen = false, lastT = null, lastXY = null;
+    const gap = s.gap || Infinity, join = s.join || 0, bridges = [];
     // decimate to ~2 points per pixel column (min/max) so long windows stay fast
     const cols = new Map();
     for (const p of s.pts) {
       if (p[0] < x0 - (x1 - x0) * 0.01 || p[1] == null || !isFinite(p[1])) { if (p[1] == null) pen = false; continue; }
       const x = X(p[0]), y = Y(p[1]);
-      if (lastT != null && p[0] - lastT > gap) pen = false;
-      lastT = p[0];
+      if (lastT != null && p[0] - lastT > gap) {
+        // a short hole (samples still on their way, or being refilled from the board) is bridged with a thin
+        // dashed line so the trace stays continuous; only a long one (board off, restarted) is left open
+        if (p[0] - lastT <= join && lastXY) bridges.push([lastXY[0], lastXY[1], x, y]);
+        pen = false;
+      }
+      lastT = p[0]; lastXY = [x, y];
       const c = Math.round(x * 2);
       if (cols.has(c) && pen) { const e = cols.get(c); if (y < e.min || y > e.max) { g.lineTo(x, y); e.min = Math.min(e.min, y); e.max = Math.max(e.max, y); } continue; }
       cols.set(c, { min: y, max: y });
       if (pen) g.lineTo(x, y); else { g.moveTo(x, y); pen = true; }
     }
     g.stroke();
+    if (bridges.length) {
+      g.save(); g.setLineDash([4, 4]); g.lineWidth = 1.2; g.globalAlpha = 0.7; g.beginPath();
+      for (const [ax, ay, bx, by] of bridges) { g.moveTo(ax, ay); g.lineTo(bx, by); }
+      g.stroke(); g.restore();
+    }
   }
   g.restore();
   // hover read-out
@@ -713,24 +743,27 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
 
 // ---- live chart
 let plotMode = "i", winS = 120, paused = false, liveHover = null;
-function relTicks(x0, x1) {
-  const span = (x1 - x0) / 1000, step = span <= 40 ? 5 : span <= 150 ? 20 : span <= 700 ? 60 : 300, out = [];
-  for (let s = 0; s <= span; s += step) out.push([x1 - s * 1000, s === 0 ? "now" : s < 60 || step < 60 ? `−${s} s` : `−${s / 60} min`]);
+// time of day on the axis (it used to count back from "now" as −20 s, −40 s, ...)
+function liveTicks(x0, x1) {
+  const span = (x1 - x0) / 1000, step = [5, 10, 15, 30, 60, 120, 300, 600].find(s => span / s <= 6) || 900, out = [];
+  for (let t = Math.ceil(x0 / 1000 / step) * step * 1000; t <= x1; t += step * 1000)
+    out.push([t, new Date(t).toLocaleTimeString([], step < 60 ? { hour12: false } : { hour12: false, hour: "2-digit", minute: "2-digit" })]);
   return out;
 }
 function drawLive() {
   const cv = $("#liveChart"); if (!cv || $('.view[data-view="live"]').hidden) return;
   const d = current && devices.get(current);
   const all = d ? d.samples : [];
-  const x1 = paused && all.length ? all[all.length - 1][0] : Date.now(), x0 = x1 - winS * 1000;
+  const newest = all.length ? all[all.length - 1][0] : 0;
+  const x1 = paused && all.length ? newest : Math.max(Date.now(), newest), x0 = x1 - winS * 1000;
   let lo = 0, hi = all.length;                 // binary search: first sample inside the window
   while (lo < hi) { const mid = (lo + hi) >> 1; if (all[mid][0] < x0 - 2000) lo = mid + 1; else hi = mid; }
   const pts = all.slice(lo);
   let series;
-  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 1500 }];
-  else { const b = d && d.state.bias; series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 1500 }]; }
+  if (plotMode === "i") series = [{ pts: pts.map(p => [p[0], p[1] * 1e-12]), color: css("--uv"), gap: 1500, join: 120000 }];
+  else { const b = d && d.state.bias; series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 1500, join: 120000 }]; }
   const fmt = t => new Date(t).toLocaleTimeString([], { hour12: false });
-  plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", relTicks, liveHover && { x: liveHover, fmt });
+  plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", liveTicks, liveHover && { x: liveHover, fmt });
 }
 setInterval(() => { if (!paused) drawLive(); }, 250);
 window.addEventListener("resize", () => { drawLive(); drawHist(); });
