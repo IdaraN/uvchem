@@ -241,6 +241,22 @@ code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-si
 .cmd input:focus { border-color: var(--uv); outline: none; box-shadow: 0 0 0 3px var(--uv-soft); }
 
 /* ---------- details, toast, dialog ---------- */
+/* ---- recordings ---- */
+.rec-head { display: flex; flex-wrap: wrap; gap: 1rem 2rem; align-items: flex-end; justify-content: space-between; margin-bottom: 1rem; }
+.rec-state { font-weight: 600; margin: 0 0 .5rem; }
+.rec-store { width: min(28rem, 80vw); height: .5rem; background: var(--line); border-radius: 99px; overflow: hidden; }
+.rec-store > div { height: 100%; width: 0; background: var(--uv); }
+.rec-dl { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-m); padding: .8rem 1.1rem; margin-bottom: 1rem; display: grid; gap: .5rem; }
+.rec-dl p { margin: 0; }
+.rec-table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-m); overflow-x: auto; margin-bottom: 1rem; }
+.rec-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.rec-table th { text-align: left; font-weight: 550; color: var(--ink-2); font-size: var(--step--1); padding: .7rem 1rem; border-bottom: 1px solid var(--line); }
+.rec-table td { padding: .6rem 1rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.rec-table tr:last-child td { border-bottom: 0; }
+.rec-table td:last-child { text-align: right; }
+.rec-table .rec-empty { color: var(--ink-3); white-space: normal; }
+.rec-live { color: var(--uv); font-weight: 600; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .panel-details { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-m); padding: .8rem 1.1rem; }
 .panel-details summary { cursor: pointer; font-weight: 550; }
 .panel-details[open] summary { margin-bottom: .9rem; }

@@ -57,7 +57,7 @@ function dev(id) {
 }
 
 // ===================================================================== views and routing
-const VIEWS = ["live", "history", "control", "network", "firmware", "console"];
+const VIEWS = ["live", "history", "recordings", "control", "network", "firmware", "console"];
 function route() {
   let v = location.hash.slice(1);
   if (!VIEWS.includes(v)) v = "live";
@@ -65,6 +65,7 @@ function route() {
   $$(".nav a").forEach(a => { if (a.dataset.view === v) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   if (v === "history") loadHistory();
   if (v === "firmware") loadManifest();
+  if (v === "recordings") { recRequestList(); renderRecordings(); }
   if (v === "console") { renderLog(true); }
   requestAnimationFrame(() => { drawLive(); drawHist(); });
 }
@@ -109,7 +110,7 @@ function cloudConnect(host, user, pass, remember) {
       if (remember) LS.set("pass", pass); else { LS.del("pass"); SS.set("pass", pass); }
       signedIn(true);
     }
-    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/fill`, `${P}/+/log`], { qos: 0 });
+    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/fill`, `${P}/+/log`, `${P}/+/recl`, `${P}/+/recd`], { qos: 0 });
     setLink("Cloud connected", true);
     sendLive();
   });
@@ -178,6 +179,8 @@ function onMessage(topic, buf, packet) {
   else if (leaf === "ota") { try { d.ota = JSON.parse(s); } catch {} }
   else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} updatePresence(d); return; }
   else if (leaf === "fill") { try { const m = JSON.parse(s); addFill(d, m.s || [], m.done); } catch {} return; }
+  else if (leaf === "recd") { recChunk(d, buf); return; }
+  else if (leaf === "recl") { try { d.recList = JSON.parse(s); d.recListAt = Date.now(); } catch {} renderRecordings(); return; }
   else if (leaf === "log") { addLog(d, s); if (!stored) parseStatusLine(d, s); }
   updatePresence(d);
   if (!current && (d.online || d.checking)) select(d.id);
@@ -254,6 +257,8 @@ function sendLive() {
   if (transport === "cloud" && client && client.connected && current && !document.hidden) {
     const d = dev(current); if (!d.pingedAt || Date.now() - d.lastPing > 30000) d.pingedAt = Date.now();
     d.lastPing = Date.now(); client.publish(`${P}/${current}/live`, "1");
+    // the instrument has no clock of its own: give it ours now and then, so recordings and history get real times
+    if (!d.timeSentAt || Date.now() - d.timeSentAt > 600000) { d.timeSentAt = Date.now(); client.publish(`${P}/${current}/cmd`, `time ${Date.now()}`, { qos: 1 }); }
   }
   liveTimer = setTimeout(sendLive, 20000);
 }
@@ -492,7 +497,7 @@ function render() {
   setHTML($("#devFlags"), flags.join(""));
 
   renderLive(d, s);
-  renderSession(d, s); renderControl(d, s);
+  renderSession(d, s); renderControl(d, s); renderRecordings();
   renderNetwork(d);
   renderFirmware(d, s);
   drawLive();
@@ -567,7 +572,7 @@ function renderSession(d, s) {
   const on = s.sess === 1, known = s.sess != null;
   const end = d && d.sessEnd ? new Date(d.sessEnd).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
   setHTML($("#cSessState"), !known ? "Waiting for the instrument (measurements need firmware 10.3.0 or newer)." :
-    on ? (d.sessEnd ? `<b>Measuring</b>, ${sessLeft(d)} left (ends about ${end})` : `<b>Measuring</b> until you stop it`) +
+    on ? (d.sessEnd ? `<b>Measuring</b>, ${sessLeft(d)} left (ends about ${end})` : s.rem === -1 ? `<b>Measuring</b> until you stop it` : `<b>Measuring</b>`) +
          `${s.tgt != null ? `, bias ${s.tgt.toFixed(3)} V` : ""}, UV LED ${s.led ? `on at ${(s.ledmA || 0).toFixed(2)} mA` : "off"}${ledPlan(s)}.`
        : `<b>Idle.</b> Choose a length and start.`);
   $("#sessStartBtn").textContent = on ? "Restart with this length" : "Start measurement";
@@ -959,7 +964,130 @@ $("#histCsv").addEventListener("click", () => {
   download(`history-${stamp()}.csv`, "time_iso,mean_pA,sd_pA,min_pA,max_pA,resistance_ohm,range,va_V,vref_V,bias_V\n" +
     hist.rows.map(r => [new Date(r.t).toISOString(), r.mean, r.sd, r.min, r.max, r.res ?? "", r.range, r.va, r.vref ?? "", r.bias].join(",")).join("\n"));
 });
-$("#tsForm").addEventListener("submit", e => { e.preventDefault(); LS.set("tsChannel", $("#tsChannel").value.trim()); LS.set("tsKey", $("#tsKey").value.trim()); loadHistory(); });
+$("#tsForm").addEventListener("submit", e => {
+  e.preventDefault(); LS.set("tsChannel", $("#tsChannel").value.trim()); LS.set("tsKey", $("#tsKey").value.trim()); loadHistory();
+  const ch = $("#tsChannel").value.trim();
+  if (/^\d+$/.test(ch) && current && devices.get(current) && devices.get(current).online) send(`tschan ${ch}`);   // for catch-up uploads
+});
+
+// ===================================================================== recordings (flash on the instrument)
+// rec list -> topic "recl" (JSON). rec get <id> [offset] -> topic "recd": binary pieces, each starting with
+// 12 bytes: recording id, offset, total size (little-endian uint32). A missed piece is asked for again from
+// where the data stopped, so a weak link only makes the download slower, never wrong.
+function recRequestList() { if (transport === "cloud" && client && client.connected && current) client.publish(`${P}/${current}/cmd`, "rec list", { qos: 1 }); }
+function fmtMB(b) { return b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} kB`; }
+function recDuration(bytes) { const n = Math.max(0, (bytes - 64) / 8); const s = n / 20; return s >= 3600 ? `${Math.floor(s / 3600)} h ${String(Math.round(s % 3600 / 60)).padStart(2, "0")} min` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`; }
+function renderRecordings() {
+  if ($('.view[data-view="recordings"]').hidden) return;
+  const d = current ? devices.get(current) : null, s = d ? d.state : {}, L = d && d.recList;
+  setHTML($("#recState"), !d ? "No instrument selected." : s.rec === -1 ? "This instrument cannot record to flash (no file system)." :
+    s.rec == null ? "Recordings need firmware 10.5.0 or newer." : s.rec === 2 ? `<span class="rec-live">Recording now</span>: #${s.recid}, ${fmtMB(s.recb || 0)} so far.` :
+    s.rec === 0 ? "Flash recording is switched off (rec on turns it back on)." : "Not recording. Every measurement you start is recorded.");
+  const tot = (L && L.total) || s.fstot, free = (L && L.free) || s.fsfree;
+  if (tot) { $("#recBar").style.width = `${Math.min(100, 100 * (tot - free) / tot).toFixed(1)}%`;
+    $("#recStore").textContent = `${fmtMB(tot - free)} used of ${fmtMB(tot)}, about ${Math.max(0, Math.floor((free - 786432) / 600000))} h of recording left.`; }
+  if (!L) return;
+  const rows = (L.files || []).map(f => {
+    const t0 = f.t0 > 0 ? new Date(f.t0) : null;
+    const when = t0 ? t0.toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : `#${f.id} (time not known)`;
+    const busy = d.dl && d.dl.id === f.id;
+    return `<tr><td>${when}${f.live ? ' <span class="rec-live">recording</span>' : ""}</td><td>${recDuration(f.bytes)}</td><td>${fmtMB(f.bytes)}</td>
+      <td>${f.bias.toFixed(3)} V</td><td>${f.led > 0 ? `${f.led.toFixed(2)} mA` : "off"}</td>
+      <td><button class="btn" type="button" data-recget="${f.id}" ${busy ? "disabled" : ""}>Download CSV</button>
+      ${f.live ? "" : `<button class="btn btn-quiet" type="button" data-recdel="${f.id}">Delete</button>`}</td></tr>`;
+  });
+  setHTML($("#recRows"), rows.length ? rows.join("") : `<tr><td colspan="6" class="rec-empty">No recordings yet. Start a measurement on the Control page.</td></tr>`);
+  if (L.count > (L.files || []).length) $("#recStore").textContent += ` The newest ${(L.files || []).length} of ${L.count} are listed.`;
+}
+$("#recRefresh").addEventListener("click", recRequestList);
+$("#recDelAll").addEventListener("click", async () => {
+  if (await confirmBox("Delete every finished recording on the instrument? This cannot be undone.", "Delete all")) { await send("rec delall"); }
+});
+$("#recRows").addEventListener("click", async e => {
+  const g = e.target.closest("[data-recget]"), x = e.target.closest("[data-recdel]");
+  const d = current && devices.get(current); if (!d) return;
+  if (g) recDownload(d, +g.dataset.recget);
+  if (x && await confirmBox(`Delete recording #${x.dataset.recdel} from the instrument? This cannot be undone.`, "Delete")) send(`rec del ${x.dataset.recdel}`);
+});
+$("#recDlCancel").addEventListener("click", () => { const d = current && devices.get(current); if (d && d.dl) { clearInterval(d.dl.timer); d.dl = null; send("rec cancel"); } $("#recDl").hidden = true; renderRecordings(); });
+function recDownload(d, id) {
+  if (d.dl) { toast("One download at a time."); return; }
+  d.dl = { id, parts: [], next: 0, total: 0, last: Date.now(), tries: 0, t0: Date.now() };
+  d.dl.timer = setInterval(() => {                     // nothing for 8 s: ask again from where it stopped
+    const dl = d.dl; if (!dl) return;
+    if (Date.now() - dl.last > 8000) {
+      if (++dl.tries > 6) { clearInterval(dl.timer); d.dl = null; $("#recDl").hidden = true; toast("The download stopped: no answer from the instrument."); renderRecordings(); return; }
+      dl.last = Date.now(); client.publish(`${P}/${d.id}/cmd`, `rec get ${dl.id} ${dl.next}`, { qos: 1 });
+    }
+  }, 2000);
+  $("#recDl").hidden = false; $("#recDlText").textContent = `Downloading recording #${id}…`; $("#recDlBar").style.width = "0%";
+  client.publish(`${P}/${d.id}/cmd`, `rec get ${id} 0`, { qos: 1 });
+  renderRecordings();
+}
+function recChunk(d, buf) {
+  const dl = d.dl; if (!dl || buf.length < 12) return;
+  const u8 = new Uint8Array(buf.buffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length) : buf);
+  const dv = new DataView(u8.buffer), id = dv.getUint32(0, true), off = dv.getUint32(4, true), total = dv.getUint32(8, true);
+  if (id !== dl.id) return;
+  dl.last = Date.now(); dl.total = total;
+  if (off !== dl.next) {                                // a piece went missing: restart from the gap (once per gap)
+    if (off > dl.next && dl.askedFor !== dl.next) { dl.askedFor = dl.next; client.publish(`${P}/${d.id}/cmd`, `rec get ${dl.id} ${dl.next}`, { qos: 1 }); }
+    return;
+  }
+  const body = u8.subarray(12); dl.parts.push(body.slice()); dl.next += body.length; dl.tries = 0;
+  const pct = total ? 100 * dl.next / total : 0;
+  $("#recDlBar").style.width = `${pct.toFixed(1)}%`;
+  $("#recDlText").textContent = `Downloading recording #${id}: ${fmtMB(dl.next)} of ${fmtMB(total)}`;
+  if (dl.next >= total || !body.length) {
+    clearInterval(dl.timer); d.dl = null;
+    const all = new Uint8Array(dl.next); let p = 0; for (const x of dl.parts) { all.set(x, p); p += x.length; }
+    const out = recToCsv(all, d.id);
+    $("#recDl").hidden = true;
+    if (!out) { toast("That file is not a recording this page can read."); return; }
+    download(out.name, out.csv);
+    toast(`Saved ${out.rows.toLocaleString()} samples.`);
+    renderRecordings();
+  }
+}
+// binary recording -> CSV (format: recorder.h in the firmware)
+function recToCsv(u8, devId) {
+  if (u8.length < 64 || String.fromCharCode(u8[0], u8[1], u8[2], u8[3]) !== "UVR1") return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const hs = dv.getUint16(6, true), seq = dv.getUint32(8, true);
+  const startMs = dv.getUint32(32, true), startEpoch = Number(dv.getBigInt64(36, true));
+  let bias = dv.getFloat32(44, true), led = dv.getFloat32(48, true);
+  // time anchors: (board ms, epoch ms). Board ms is 30 bits in each sample; unwrap it.
+  const anchors = []; if (startEpoch > 0) anchors.push([startMs, startEpoch]);
+  let aMs = null, aLo = null;
+  const lines = ["time_utc,time_local,elapsed_s,current_pA,range,bias_V,uv_led_mA"];
+  const samples = [];
+  let wrap = 0, prev = -1;
+  for (let o = hs; o + 8 <= u8.length; o += 8) {
+    const a = dv.getUint32(o, true), b = dv.getUint32(o + 4, true);
+    if ((a & 0xFFFFFF00) >>> 0 === 0xFFFFFF00) {
+      const t = a & 0xFF, f = dv.getFloat32(o + 4, true);
+      if (t === 1) aMs = b; else if (t === 2) aLo = b;
+      else if (t === 3 && aMs != null && aLo != null) { anchors.push([aMs, b * 4294967296 + aLo]); aMs = aLo = null; }
+      else if (t === 4) samples.push(["b", f]); else if (t === 5) samples.push(["l", f]);
+      continue;
+    }
+    let ms = (a & 0x3FFFFFFF) >>> 0; if (prev >= 0 && ms + wrap < prev - 1e8) wrap += 0x40000000; ms += wrap; prev = ms;
+    samples.push([ms, dv.getFloat32(o + 4, true), a >>> 30]);
+  }
+  const anc = anchors.length ? anchors[anchors.length - 1] : null;      // latest anchor (all in one board boot)
+  let first = null, n = 0;
+  for (const x of samples) {
+    if (x[0] === "b") { bias = x[1]; continue; }
+    if (x[0] === "l") { led = x[1]; continue; }
+    const [ms, pA, r] = x; if (first == null) first = ms;
+    const ep = anc ? anc[1] + (ms - anc[0]) : null;
+    const tu = ep ? new Date(ep).toISOString() : "", tl = ep ? new Date(ep - new Date(ep).getTimezoneOffset() * 60000).toISOString().replace("Z", "") : "";
+    lines.push(`${tu},${tl},${((ms - first) / 1000).toFixed(3)},${pA.toPrecision(7)},${r},${bias.toFixed(4)},${led.toFixed(2)}`);
+    n++;
+  }
+  const day = anc ? new Date(anc[1] + ((first ?? anc[0]) - anc[0])).toISOString().slice(0, 16).replace(/[:T]/g, "-") : `rec${seq}`;
+  return { csv: lines.join("\n") + "\n", name: `uvchem_${devId}_rec${seq}_${day}.csv`, rows: n };
+}
 
 $("#sessLen").addEventListener("change", () => { $("#sessCustomWrap").hidden = $("#sessLen").value !== "custom"; });
 $("#sessLed").addEventListener("change", () => { $$(".sess-led").forEach(x => x.hidden = $("#sessLed").value !== "on"); });
