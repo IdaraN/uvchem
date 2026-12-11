@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/style.css?v=20261203d">
+<link rel="stylesheet" href="assets/style.css?v=20261211a">
 </head>
 <body>
 
@@ -64,6 +64,7 @@
     <nav class="nav" aria-label="Sections">
       <a href="#live" data-view="live">Live</a>
       <a href="#history" data-view="history">History</a>
+      <a href="#recordings" data-view="recordings">Recordings</a>
       <a href="#control" data-view="control">Control</a>
       <a href="#network" data-view="network">Wi-Fi</a>
       <a href="#firmware" data-view="firmware">Firmware</a>
@@ -78,7 +79,7 @@
 
     <div class="rail-foot">
       <span id="linkState" class="link-state">Connecting</span>
-      <span class="site-ver" title="Website version">site 20261203d</span>
+      <span class="site-ver" title="Website version">site 20261211a</span>
       <button class="btn btn-quiet" id="signOut" type="button">Sign out</button>
     </div>
   </aside>
@@ -166,8 +167,35 @@
           <label class="field"><span>Read API key (private channels)</span><input id="tsKey" spellcheck="false"></label>
           <button class="btn" type="submit">Use this channel</button>
         </form>
-        <p class="hint">The instrument uploads a summary every 20 s: mean, spread, minimum and maximum current (fields 1–4), range (5), Va (6), sensor resistance (7, in ohms), bias (8), and VREF in the status text. Set its write key with <code>tskey &lt;key&gt;</code>.</p>
+        <p class="hint">The instrument uploads a summary every 20 s: mean, spread, minimum and maximum current (fields 1–4), range (5), Va (6), sensor resistance (7, in ohms), bias (8), and VREF in the status text. Set its write key with <code>tskey &lt;key&gt;</code>. Summaries made while the instrument was offline are kept on its flash and sent later with their original times; for that it needs this channel ID, which "Use this channel" also sends to the instrument.</p>
       </details>
+    </section>
+
+    <!-- ---------- recordings ---------- -->
+    <section class="view" data-view="recordings" aria-label="Recordings" hidden>
+      <div class="rec-head">
+        <div>
+          <p class="rec-state" id="recState">—</p>
+          <div class="rec-store" aria-hidden="true"><div id="recBar"></div></div>
+          <p class="hint" id="recStore"></p>
+        </div>
+        <div class="row">
+          <button class="btn" type="button" id="recRefresh">Refresh list</button>
+          <button class="btn btn-quiet" type="button" id="recDelAll">Delete all finished</button>
+        </div>
+      </div>
+      <div class="rec-dl" id="recDl" hidden>
+        <p id="recDlText">—</p>
+        <div class="progress"><div id="recDlBar"></div></div>
+        <button class="btn btn-quiet" type="button" id="recDlCancel">Cancel</button>
+      </div>
+      <div class="rec-table-wrap">
+        <table class="rec-table">
+          <thead><tr><th scope="col">Started</th><th scope="col">Length</th><th scope="col">Size</th><th scope="col">Bias</th><th scope="col">UV LED at start</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+          <tbody id="recRows"><tr><td colspan="6" class="rec-empty">Open this page while the instrument is online to see its recordings.</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint">Every measurement is recorded on the instrument's own flash memory at full rate (every sample, about 20 a second), whatever the Wi-Fi is doing, and survives power cuts. About 14 hours fit; when space runs low the oldest recording is deleted. A download goes through the cloud link and takes roughly 30 seconds per hour of recording.</p>
     </section>
 
     <!-- ---------- control ---------- -->
@@ -378,8 +406,8 @@
   </symbol>
 </svg>
 
-<script src="config.js?v=20261203d"></script>
+<script src="config.js?v=20261211a"></script>
 <script src="vendor/mqtt.min.js"></script>
-<script src="assets/app.js?v=20261203d"></script>
+<script src="assets/app.js?v=20261211a"></script>
 </body>
 </html>
