@@ -35,6 +35,7 @@ $$(".site-name").forEach(e => e.textContent = CFG.siteName);
 const PREFIX = [[1e-15, "f"], [1e-12, "p"], [1e-9, "n"], [1e-6, "µ"], [1e-3, "m"], [1, ""], [1e3, "k"], [1e6, "M"], [1e9, "G"], [1e12, "T"]];
 function si(v, unit, digits = 4) {                     // 0.0000000026541 A -> ["2.654", "nA"]
   if (v == null || !isFinite(v)) return ["—", unit];
+  if (unit === "") return [String(+v.toPrecision(Math.min(digits, 4))), ""];   // plain numbers (normalized curves)
   const a = Math.abs(v);
   let p = PREFIX[0];
   for (const q of PREFIX) if (a >= q[0] * 0.9995) p = q;
@@ -110,7 +111,7 @@ function cloudConnect(host, user, pass, remember) {
       if (remember) LS.set("pass", pass); else { LS.del("pass"); SS.set("pass", pass); }
       signedIn(true);
     }
-    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/fill`, `${P}/+/log`, `${P}/+/recl`, `${P}/+/recd`], { qos: 0 });
+    c.subscribe([`${P}/+/online`, `${P}/+/state`, `${P}/+/wifi`, `${P}/+/ota`, `${P}/+/data`, `${P}/+/fill`, `${P}/+/log`, `${P}/+/recl`, `${P}/+/recd`, `${P}/+/refd`], { qos: 0 });
     setLink("Cloud connected", true);
     sendLive();
   });
@@ -119,7 +120,8 @@ function cloudConnect(host, user, pass, remember) {
   c.on("error", e => {
     const m = String(e && e.message || e);
     if (first) {
-      if (/auth|Bad user|5|not authori/i.test(m) && /Connection refused/i.test(m)) fail("The broker refused this username or password.");
+      if (/auth|Bad user|5|not authori/i.test(m) && /Connection refused/i.test(m))
+        fail(/^[A-Z]/.test(user) ? `The broker refused this login. Usernames are case-sensitive: is "${user}" meant to start with a capital letter? (Phone keyboards add one.)` : "The broker refused this username or password.");
       else fail("Could not reach the broker. Check the broker address and your internet connection.");
     } else setLink("Link error", false);
   });
@@ -169,6 +171,11 @@ function onMessage(topic, buf, packet) {
       if (!stored && prev && prev.up != null && st.up != null && st.up + 5 < prev.up)
         addLog(d, `— instrument RESTARTED (reason: ${st.rr || "unknown"}) after ${uptime(prev.up)}`);
       if (!stored && prev && prev.wdrop != null && st.wdrop > prev.wdrop) addLog(d, `— instrument lost Wi-Fi (${st.wdrop}× since power-up)`);
+      if (!stored && d.state && d.state.led != null && st.led != null && !!st.led !== !!d.state.led) {
+        (d.ledMarks = d.ledMarks || []).push({ t: Date.now(), on: !!st.led, label: st.led ? "UV on" : "UV off" });
+        evAdd(d, st.led ? `<b class="ev-led">UV LED on</b>${st.ledmA ? `, ${(+st.ledmA).toFixed(1)} mA` : ""}` : `<b class="ev-led">UV LED off</b>`);
+        if (d.ledMarks.length > 50) d.ledMarks.shift();
+      }
       d.state = st;
       if (!stored) d.sessEnd = st.sess && st.rem > 0 ? Date.now() + st.rem * 1000 : null;
       if (st.crash && d.crashShown !== st.crash) { d.crashShown = st.crash; addLog(d, "# " + st.crash); }
@@ -180,7 +187,8 @@ function onMessage(topic, buf, packet) {
   else if (leaf === "data") { try { addBatch(d, JSON.parse(s).s); } catch {} updatePresence(d); return; }
   else if (leaf === "fill") { try { const m = JSON.parse(s); addFill(d, m.s || [], m.done); } catch {} return; }
   else if (leaf === "recd") { recChunk(d, buf); return; }
-  else if (leaf === "recl") { try { d.recList = JSON.parse(s); d.recListAt = Date.now(); } catch {} renderRecordings(); return; }
+  else if (leaf === "refd") { refPiece(d, s); return; }
+  else if (leaf === "recl") { try { d.recList = JSON.parse(s); d.recListAt = Date.now(); } catch {} renderRecordings(); latestDirty = true; renderLatest(); return; }
   else if (leaf === "log") { addLog(d, s); if (!stored) parseStatusLine(d, s); }
   updatePresence(d);
   if (!current && (d.online || d.checking)) select(d.id);
@@ -280,10 +288,10 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) { li
 window.addEventListener("online", () => linkCheck(true));
 
 // ===================================================================== sending commands (any transport)
-async function send(cmd) {
+async function send(cmd, quiet) {
   cmd = cmd.trim(); if (!cmd) return false;
   const d = current && dev(current);
-  if (d) addLog(d, "> " + cmd, true);
+  if (d && !quiet) addLog(d, "> " + cmd, true);
   try {
     if (transport === "cloud") {
       if (!client || !client.connected) throw new Error("The cloud link is down; the command was not sent.");
@@ -427,6 +435,7 @@ function parseStatusLine(d, line) {
 const LOG_MAX = 1500;
 function addLog(d, text, mine = false) {
   d.log.push({ t: new Date(), text, mine });
+  if (!mine) evNote(d, text);
   if (d.log.length > LOG_MAX) d.log.splice(0, d.log.length - LOG_MAX);
   if (d.id === current && !$('.view[data-view="console"]').hidden) renderLog(false, d.log[d.log.length - 1]);
 }
@@ -486,7 +495,7 @@ function render() {
     if (transport === "cloud" && s.ssid) flags.push(`<span class="flag">${esc(s.ssid)}${s.rssi != null ? `, ${s.rssi} dBm` : ""}</span>`);
     if (transport === "ble") flags.push(`<span class="flag">Bluetooth</span>`);
     if (transport === "usb") flags.push(`<span class="flag">USB</span>`);
-    if (d.online && s.sess === 0) flags.push(`<span class="flag">Idle</span>`);
+    if (d.online && s.sess === 0) flags.push(s.swait ? `<span class="flag">Waiting: ${esc(nextRunText(s).replace(/^Run (\d+).* starts at /, "run $1 at "))}</span>` : `<span class="flag">Idle</span>`);
     if (d.online && s.sess === 1) flags.push(`<span class="flag uv">Measuring${sessLeft(d) ? `, ${sessLeft(d)} left` : ""}</span>`);
     if (s.zero) flags.push(`<span class="flag warn">Zeroing</span>`);
     if (s.bn) flags.push(`<span class="flag warn">Nulling bias</span>`);
@@ -497,7 +506,7 @@ function render() {
   setHTML($("#devFlags"), flags.join(""));
 
   renderLive(d, s);
-  renderSession(d, s); renderControl(d, s); renderRecordings();
+  renderSession(d, s); renderControl(d, s); renderRecordings(); renderDash(d, s); renderRef(d, s);
   renderNetwork(d);
   renderFirmware(d, s);
   drawLive();
@@ -527,7 +536,8 @@ function renderLive(d, s) {
     : s.sess === 0 ? "Idle. This is the last reading of the previous measurement."
     : s.zero ? "Zeroing: the input relay is open." : s.acq === 0 ? "Acquisition is stopped (a1 to restart)."
     : transport === "cloud" && !d.samples.length ? "Waiting for the live stream (starts within a few seconds)." : "Sensor current, filtered.";
-  $("#rdSub").textContent = sub;
+  const rsx = s.ranges || [];
+  $("#rdSub").textContent = sub === "Sensor current, filtered." && rsx.length ? `range ${rangeLabel(rsx[s.r])}${s.auto ? ", auto" : ", fixed"}` : sub;
 
   // range ladder: one rung per feedback resistor, the active one filled with |I| / full scale
   const rs = s.ranges || [];
@@ -543,7 +553,9 @@ function renderLive(d, s) {
   $("#fBias").textContent = s.bias != null ? `${volts(s.bias)}${s.dac ? (s.lock ? " held" : " settling") : ""}` : "—";
   $("#fVa").textContent = s.va != null || s.vref != null ? `${volts(s.va, 3)} / ${volts(s.vref, 3)}` : "—";
   const R = resistance(s.bias, pA);
-  $("#fRes").textContent = R != null ? siStr(R, "Ω", 4) : "—";
+  if (R != null) { const [rv, ru] = si(R, "Ω", 4); $("#fRes").textContent = rv; $("#fResUnit").textContent = " " + ru; }
+  else { $("#fRes").textContent = "—"; $("#fResUnit").textContent = ""; }
+  $("#fResSub").textContent = resSubText(d, s, R);
   $("#fLed").textContent = s.led == null ? "—" : s.led ? `On, ${s.ledmA ? s.ledmA.toFixed(1) : "?"} mA` : "Off";
   $("#fAvg").textContent = s.navg ? `${s.navg} samples, ${(s.navg / 20).toFixed(2)} s` : "—";
 
@@ -553,7 +565,8 @@ function renderLive(d, s) {
 }
 function resistance(bias, pA) {
   if (bias == null || pA == null || !isFinite(bias) || !isFinite(pA) || Math.abs(pA) < 1e-3 || Math.abs(bias) < 1e-3) return null;
-  return Math.abs(bias / (pA * 1e-12));          // magnitude: the sign only says which way the current flows
+  const r = bias / (pA * 1e-12);                 // blank when the current flows against the bias: noise or offset
+  return r > 0 ? r : null;                       // dominates, so it is not a physical resistance
 }
 
 // time left in the running measurement, from the end time the instrument reported
@@ -568,15 +581,28 @@ function ledPlan(s) {
   const t0 = Date.now() - s.sel * 1000, hm = m => new Date(t0 + m * 60000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return ` (scheduled on at ${hm(s.sledat || 0)}${s.sledfor ? `, off at ${hm((s.sledat || 0) + s.sledfor)}` : ""})`;
 }
+function repText(s, long) {                    // "run 2 of 6, every 4 h" / next start
+  if (!s.severy) return "";
+  const runs = s.sruns ? `run ${s.srun} of ${s.sruns}` : `run ${s.srun}`;
+  return long ? `${runs}, repeating every ${lenText(s.severy)}${s.sruns ? "" : " until stopped"}` : `${runs}, every ${lenText(s.severy)}`;
+}
+function nextRunText(s) {
+  if (!s.swait) return "";
+  const at = new Date(Date.now() + (s.snext || 0) * 1000), n = s.srun + 1;
+  const when = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + (at.toDateString() !== new Date().toDateString() ? ` ${at.toLocaleDateString([], { weekday: "short" })}` : "");
+  return `Run ${n}${s.sruns ? ` of ${s.sruns}` : ""} starts at ${when}`;
+}
 function renderSession(d, s) {
   const on = s.sess === 1, known = s.sess != null;
   const end = d && d.sessEnd ? new Date(d.sessEnd).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
   setHTML($("#cSessState"), !known ? "Waiting for the instrument (measurements need firmware 10.3.0 or newer)." :
     on ? (d.sessEnd ? `<b>Measuring</b>, ${sessLeft(d)} left (ends about ${end})` : s.rem === -1 ? `<b>Measuring</b> until you stop it` : `<b>Measuring</b>`) +
-         `${s.tgt != null ? `, bias ${s.tgt.toFixed(3)} V` : ""}, UV LED ${s.led ? `on at ${(s.ledmA || 0).toFixed(2)} mA` : "off"}${ledPlan(s)}.`
+         `${s.tgt != null ? `, bias ${s.tgt.toFixed(3)} V` : ""}, UV LED ${s.led ? `on at ${(s.ledmA || 0).toFixed(2)} mA` : "off"}${ledPlan(s)}` +
+         `${s.severy ? `; ${repText(s, true)}` : ""}.`
+       : s.swait ? `<b>Waiting between runs.</b> ${nextRunText(s)} (${repText(s, true).replace(/^run \d+( of \d+)?, /, "")}). Stop cancels the repeats.`
        : `<b>Idle.</b> Choose a length and start.`);
-  $("#sessStartBtn").textContent = on ? "Restart with this length" : "Start measurement";
-  $("#sessStopBtn").disabled = !on;
+  $("#sessStartBtn").textContent = on || s.swait ? "Restart with these settings" : "Start measurement";
+  $("#sessStopBtn").disabled = !on && !s.swait;
   if (s.iclk != null && document.activeElement !== $("#idleClk")) $("#idleClk").checked = s.iclk < 240;
   const lmA = $("#sessLedmA"); if (s.ledmA && !lmA.value) lmA.placeholder = s.ledmA.toFixed(2);
   const bi = $("#sessBias"); if (s.tgt != null && document.activeElement !== bi) bi.placeholder = `now ${s.tgt.toFixed(3)}`;
@@ -679,7 +705,7 @@ function setupCanvas(cv) {
 }
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 // series: [{pts:[[t,y],...], color, band:[[t,lo,hi],...]}], x range [x0,x1], unit "A" | "Ω"
-function plot(cv, series, x0, x1, unit, xFmt, hover) {
+function plot(cv, series, x0, x1, unit, xFmt, hover, marks) {
   if (!cv.clientWidth) return null;
   const { g, w, h } = setupCanvas(cv);
   const L = 74, R = 16, T = 14, B = 30, pw = w - L - R, ph = h - T - B;
@@ -728,6 +754,14 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
   for (const [t, label] of xFmt(x0, x1)) { const x = X(t); if (x > L + 20 && x < L + pw - 10) g.fillText(label, x, T + ph + 9); }
   // data
   g.save(); g.beginPath(); g.rect(L, T, pw, ph); g.clip();
+  // UV LED on periods shaded (from the on/off marks; an on with no off yet runs to the right edge)
+  if (marks && marks.length) {
+    const ms = [...marks].sort((a, b) => a.t - b.t); g.fillStyle = css("--led-soft");
+    for (let i = 0; i < ms.length; i++) if (ms[i].on) {
+      const off = ms.slice(i + 1).find(m => !m.on), a = Math.max(ms[i].t, x0), b = Math.min(off ? off.t : x1, x1);
+      if (b > a) g.fillRect(X(a), T, X(b) - X(a), ph);
+    }
+  }
   for (const s of series) {
     if (s.band && s.band.length) {
       g.fillStyle = s.bandColor; g.beginPath();
@@ -735,7 +769,7 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
       for (let i = s.band.length - 1; i >= 0; i--) g.lineTo(X(s.band[i][0]), Y(s.band[i][1]));
       g.closePath(); g.fill();
     }
-    g.strokeStyle = s.color; g.lineWidth = 1.6; g.lineJoin = "round"; g.beginPath();
+    g.strokeStyle = s.color; g.lineWidth = s.width || 1.6; g.lineJoin = "round"; g.setLineDash(s.dash || []); g.beginPath();
     let pen = false, lastT = null, lastXY = null;
     const gap = s.gap || Infinity, join = s.join || 0, bridges = [];
     // decimate to ~2 points per pixel column (min/max) so long windows stay fast
@@ -761,6 +795,17 @@ function plot(cv, series, x0, x1, unit, xFmt, hover) {
       for (const [ax, ay, bx, by] of bridges) { g.moveTo(ax, ay); g.lineTo(bx, by); }
       g.stroke(); g.restore();
     }
+    g.setLineDash([]);
+  }
+  // UV LED switching: a dashed vertical line with a small label at the top
+  for (const m of marks || []) {
+    if (m.t < x0 || m.t > x1) continue;
+    const x = Math.round(X(m.t)) + 0.5, col = m.on ? css("--led") : css("--ink-3");
+    g.strokeStyle = col; g.lineWidth = 1.2; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(x, T); g.lineTo(x, T + ph); g.stroke(); g.setLineDash([]);
+    g.font = `600 11px ${css("--font")}`; const tw = g.measureText(m.label).width + 10;
+    const bx = Math.min(x + 3, L + pw - tw);
+    g.fillStyle = m.on ? css("--led-soft") : css("--surface"); g.fillRect(bx, T + 2, tw, 17);
+    g.fillStyle = col; g.textAlign = "left"; g.textBaseline = "middle"; g.fillText(m.label, bx + 5, T + 10.5);
   }
   g.restore();
   // hover read-out
@@ -814,7 +859,7 @@ function drawLive() {
     series = [{ pts: pts.map(p => [p[0], resistance(b, p[1])]), color: css("--uv"), gap: 1500, join: 120000, empty: why }];
   }
   const fmt = t => new Date(t).toLocaleTimeString([], { hour12: false });
-  plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", liveTicks, liveHover && { x: liveHover, fmt });
+  plot(cv, series, x0, x1, plotMode === "i" ? "A" : "Ω", liveTicks, liveHover && { x: liveHover, fmt }, d && d.ledMarks);
 }
 setInterval(() => { if (!paused) drawLive(); }, 250);
 window.addEventListener("resize", () => { drawLive(); drawHist(); });
@@ -916,7 +961,9 @@ window.addEventListener("resize", () => { if (!$("#signin").hidden) drawArt(); }
 // ===================================================================== events
 $("#signinForm").addEventListener("submit", e => {
   e.preventDefault();
-  const host = (CFG.broker || $("#inHost").value).trim().replace(/^wss?:\/\//, "").replace(/[:/].*$/, "");
+  // phone keyboards capitalise the first letter and may add a space: host names are lower case, and broker
+  // usernames are case-sensitive, so "Uv_pico" would be refused - warn rather than guess
+  const host = (CFG.broker || $("#inHost").value).trim().replace(/^wss?:\/\//, "").replace(/[:/].*$/, "").toLowerCase();
   if (!host) { const er = $("#signinError"); er.textContent = "Enter the broker address."; er.hidden = false; return; }
   cloudConnect(host, $("#inUser").value.trim(), $("#inPass").value, $("#inRemember").checked);
 });
@@ -974,55 +1021,141 @@ $("#tsForm").addEventListener("submit", e => {
 // rec list -> topic "recl" (JSON). rec get <id> [offset] -> topic "recd": binary pieces, each starting with
 // 12 bytes: recording id, offset, total size (little-endian uint32). A missed piece is asked for again from
 // where the data stopped, so a weak link only makes the download slower, never wrong.
-function recRequestList() { if (transport === "cloud" && client && client.connected && current) client.publish(`${P}/${current}/cmd`, "rec list", { qos: 1 }); }
+function recRequestList() { if (current) LS.set("lastDevice", current);
+  if (!(transport === "cloud" && client && client.connected && current)) return; client.publish(`${P}/${current}/cmd`, "rec list", { qos: 1 }); }
 function fmtMB(b) { return b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} kB`; }
-function recDuration(bytes) { const n = Math.max(0, (bytes - 64) / 8); const s = n / 20; return s >= 3600 ? `${Math.floor(s / 3600)} h ${String(Math.round(s % 3600 / 60)).padStart(2, "0")} min` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`; }
+function recDuration(bytes, v = 3) { const n = Math.max(0, (bytes - 64) / (v === 1 ? 8 : v === 2 ? 4.1 : 2.1)); const s = n / 20; return s >= 3600 ? `${Math.floor(s / 3600)} h ${String(Math.round(s % 3600 / 60)).padStart(2, "0")} min` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`; }
+// ---- copies kept in this browser (IndexedDB), so past recordings stay viewable while the instrument is offline.
+// While the instrument is online the page tops up each copy in the background (one small request a minute);
+// a recording the instrument later deletes for space stays here until "Remove" is pressed.
+const recDB = (() => {
+  let p;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open("uvchem-recordings", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("recs", { keyPath: "key" });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const run = async (mode, fn) => { const db = await open(); return new Promise((res, rej) => {
+    const t = db.transaction("recs", mode), q = fn(t.objectStore("recs"));
+    t.oncomplete = () => res(q ? q.result : undefined); t.onerror = () => rej(t.error); }); };
+  return { put: v => run("readwrite", st => st.put(v)), del: k => run("readwrite", st => st.delete(k)), all: () => run("readonly", st => st.getAll()) };
+})();
+const recCache = new Map();                    // key -> { key, dev, id, meta, data: Uint8Array, savedAt }
+const recKey = (dev, f) => `${dev}:${f.id}:${f.t0 || 0}`;
+recDB.all().then(list => { for (const r of list || []) recCache.set(r.key, r); renderRecordings(); }).catch(() => {});
+// ask the browser to keep this storage for good (otherwise it may clear it when the disk runs low)
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+function recCacheSave(r) { recCache.set(r.key, r); recDB.put(r).catch(e => toast("This browser would not store the copy: " + e.message)); }
+function recDevId() { return current || LS.get("lastDevice", null); }
+
+function recRows(dev, L) {                     // instrument's list merged with the copies in this browser
+  const rows = new Map();
+  for (const r of recCache.values()) if (r.dev === dev) rows.set(r.key, { f: r.meta, have: r.data ? r.data.length : 0, onBoard: false, key: r.key });
+  for (const a of archRecs(dev)) {
+    const k = recKey(dev, a), c = recCache.get(k), old = rows.get(k);
+    rows.set(k, { f: old ? { ...a, ...old.f, bytes: Math.max(a.bytes, (old.f && old.f.bytes) || 0) } : a, have: c && c.data ? c.data.length : 0, onBoard: false, key: k, arch: a.bytes });
+  }
+  for (const f of (L && L.files) || []) {
+    const k = recKey(dev, f), c = recCache.get(k), a = rows.get(k);
+    rows.set(k, { f, have: c && c.data ? c.data.length : 0, onBoard: true, key: k, arch: a && a.arch });
+  }
+  return [...rows.values()].sort((a, b) => (b.f.t0 || 0) - (a.f.t0 || 0) || b.f.id - a.f.id);
+}
 function renderRecordings() {
   if ($('.view[data-view="recordings"]').hidden) return;
-  const d = current ? devices.get(current) : null, s = d ? d.state : {}, L = d && d.recList;
-  setHTML($("#recState"), !d ? "No instrument selected." : s.rec === -1 ? "This instrument cannot record to flash (no file system)." :
+  const dev = recDevId(), d = dev ? devices.get(dev) : null, s = d ? d.state : {}, L = d && d.recList, online = d && d.online;
+  setHTML($("#recState"), !dev ? "No instrument selected." : !online ? "The instrument is offline. Showing the copies saved in this browser." :
+    s.rec === -1 ? "This instrument cannot record to flash (no file system)." :
     s.rec == null ? "Recordings need firmware 10.5.0 or newer." : s.rec === 2 ? `<span class="rec-live">Recording now</span>: #${s.recid}, ${fmtMB(s.recb || 0)} so far.` :
     s.rec === 0 ? "Flash recording is switched off (rec on turns it back on)." : "Not recording. Every measurement you start is recorded.");
   const tot = (L && L.total) || s.fstot, free = (L && L.free) || s.fsfree;
   if (tot) { $("#recBar").style.width = `${Math.min(100, 100 * (tot - free) / tot).toFixed(1)}%`;
-    $("#recStore").textContent = `${fmtMB(tot - free)} used of ${fmtMB(tot)}, about ${Math.max(0, Math.floor((free - 786432) / 600000))} h of recording left.`; }
-  if (!L) return;
-  const rows = (L.files || []).map(f => {
+    $("#recStore").textContent = `On the instrument: ${fmtMB(tot - free)} used of ${fmtMB(tot)}, about ${Math.max(0, Math.floor((free - 786432) / (s.fw && !/^10\.[0-5]\./.test(s.fw) ? 155000 : 300000)))} h of recording left.`; }
+  const rows = dev ? recRows(dev, online ? L : null) : [];
+  const html = rows.map(({ f, have, onBoard, key }) => {
     const t0 = f.t0 > 0 ? new Date(f.t0) : null;
     const when = t0 ? t0.toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : `#${f.id} (time not known)`;
-    const busy = d.dl && d.dl.id === f.id;
-    return `<tr><td>${when}${f.live ? ' <span class="rec-live">recording</span>' : ""}</td><td>${recDuration(f.bytes)}</td><td>${fmtMB(f.bytes)}</td>
-      <td>${f.bias.toFixed(3)} V</td><td>${f.led > 0 ? `${f.led.toFixed(2)} mA` : "off"}</td>
-      <td><button class="btn" type="button" data-recget="${f.id}" ${busy ? "disabled" : ""}>Download CSV</button>
-      ${f.live ? "" : `<button class="btn btn-quiet" type="button" data-recdel="${f.id}">Delete</button>`}</td></tr>`;
+    const size = Math.max(f.bytes || 0, have), busy = d && d.dl && d.dl.id === f.id && d.dl.mode === "csv";
+    const copy = !have ? "" : have >= (f.bytes || 0) && !f.live ? "saved here" : `saved here up to ${recDuration(have, f.v)}`;
+    const inArch = rowsArch(key);
+    const where = [inArch ? "in the cloud archive" : "", !have ? "" : online && !onBoard ? `${copy}, deleted from the instrument` : copy].filter(Boolean).join(", ") || "not saved here";
+    const canGet = (onBoard && online) || have > 64 || rowsArch(key);
+    return `<tr><td>${when}${f.live && online ? ' <span class="rec-live">recording</span>' : ""}<div class="rec-where">${where}</div></td>
+      <td>${recDuration(size, f.v)}</td><td>${fmtMB(size)}</td><td>${(f.bias || 0).toFixed(3)} V</td><td>${f.led > 0 ? `${f.led.toFixed(2)} mA` : "off"}</td>
+      <td><button class="btn" type="button" data-recview="${key}" ${!canGet ? "disabled" : ""}>View</button>
+      <button class="btn btn-quiet" type="button" data-recget="${key}" ${busy || !canGet ? "disabled" : ""}>CSV</button>
+      ${onBoard && online && !f.live ? `<button class="btn btn-quiet" type="button" data-recdel="${f.id}">Delete</button>` : ""}
+      ${online && !onBoard && have ? `<button class="btn btn-quiet" type="button" data-recforget="${key}">Remove</button>` : ""}</td></tr>`;
   });
-  setHTML($("#recRows"), rows.length ? rows.join("") : `<tr><td colspan="6" class="rec-empty">No recordings yet. Start a measurement on the Control page.</td></tr>`);
-  if (L.count > (L.files || []).length) $("#recStore").textContent += ` The newest ${(L.files || []).length} of ${L.count} are listed.`;
+  setHTML($("#recRows"), html.length ? html.join("") : `<tr><td colspan="6" class="rec-empty">${online ? "No recordings yet. Start a measurement on the Control page." : "No recordings are saved in this browser yet. They are copied here while the instrument is online and this site is open."}</td></tr>`);
+  if (online && L && L.count > (L.files || []).length) $("#recStore").textContent += ` The newest ${(L.files || []).length} of ${L.count} are listed.`;
 }
-$("#recRefresh").addEventListener("click", recRequestList);
+$("#recRefresh").addEventListener("click", () => {
+  const d = recDevId() && devices.get(recDevId());
+  if (!d || !d.online) { toast("The instrument is offline: these are the copies saved in this browser."); renderRecordings(); return; }
+  recRequestList();
+});
 $("#recDelAll").addEventListener("click", async () => {
-  if (await confirmBox("Delete every finished recording on the instrument? This cannot be undone.", "Delete all")) { await send("rec delall"); }
+  if (await confirmBox("Delete every finished recording on the instrument? Copies saved in this browser are kept.", "Delete all")) { await send("rec delall"); }
 });
 $("#recRows").addEventListener("click", async e => {
-  const g = e.target.closest("[data-recget]"), x = e.target.closest("[data-recdel]");
-  const d = current && devices.get(current); if (!d) return;
-  if (g) recDownload(d, +g.dataset.recget);
-  if (x && await confirmBox(`Delete recording #${x.dataset.recdel} from the instrument? This cannot be undone.`, "Delete")) send(`rec del ${x.dataset.recdel}`);
+  const vw = e.target.closest("[data-recview]"); if (vw) { recOpen(vw.dataset.recview); return; }
+  const g = e.target.closest("[data-recget]"), x = e.target.closest("[data-recdel]"), fo = e.target.closest("[data-recforget]");
+  const dev = recDevId(), d = dev && devices.get(dev);
+  if (g) recGetCsv(dev, d, g.dataset.recget);
+  if (x && await confirmBox(`Delete recording #${x.dataset.recdel} from the instrument? A copy saved in this browser is kept.`, "Delete")) send(`rec del ${x.dataset.recdel}`);
+  if (fo && await confirmBox("Remove this recording from this browser? It is no longer on the instrument, so this copy is the last one here.", "Remove")) {
+    recCache.delete(fo.dataset.recforget); recDB.del(fo.dataset.recforget).catch(() => {}); renderRecordings();
+  }
 });
-$("#recDlCancel").addEventListener("click", () => { const d = current && devices.get(current); if (d && d.dl) { clearInterval(d.dl.timer); d.dl = null; send("rec cancel"); } $("#recDl").hidden = true; renderRecordings(); });
-function recDownload(d, id) {
-  if (d.dl) { toast("One download at a time."); return; }
-  d.dl = { id, parts: [], next: 0, total: 0, last: Date.now(), tries: 0, t0: Date.now() };
+$("#recDlCancel").addEventListener("click", () => { const d = recDevId() && devices.get(recDevId()); if (d && d.dl) { clearInterval(d.dl.timer); d.dl = null; send("rec cancel"); } $("#recDl").hidden = true; renderRecordings(); });
+
+function recCsvFromCache(dev, key) {
+  const c = recCache.get(key); if (!c || !c.data) return false;
+  const out = recToCsv(c.data, dev);
+  if (!out) { toast("That copy is not a recording this page can read."); return true; }
+  download(out.name, out.csv); toast(`Saved ${out.rows.toLocaleString()} samples.`);
+  return true;
+}
+async function recGetCsv(dev, d, key) {
+  const row = recRows(dev, d && d.online ? d.recList : null).find(r => r.key === key); if (!row) return;
+  try { await archEnsure(dev, key); } catch (e) { toast("Cloud archive: " + e.message); }
+  if (!(d && d.online && row.onBoard)) { recCsvFromCache(dev, key); return; }
+  row.have = (recCache.get(key) && recCache.get(key).data || []).length;
+  const complete = row.have >= (row.f.bytes || 0) && !(row.f.live && d && d.online);
+  if (complete || !(d && d.online && row.onBoard)) { recCsvFromCache(dev, key); return; }      // offline, or nothing new
+  if (d.dl) { if (d.dl.mode === "sync") { clearInterval(d.dl.timer); d.dl = null; } else { toast("One download at a time."); return; } }
+  recFetch(d, row.f, "csv");
+}
+// fetch what this browser does not have yet; mode "csv" also saves the CSV at the end, "sync" just keeps the copy
+function recFetch(d, f, mode) {
+  const key = recKey(d.id, f), c = recCache.get(key), from = c && c.data ? c.data.length : 0;
+  d.dl = { id: f.id, key, f, mode, parts: [], start: from, next: from, total: 0, last: Date.now(), tries: 0 };
   d.dl.timer = setInterval(() => {                     // nothing for 8 s: ask again from where it stopped
     const dl = d.dl; if (!dl) return;
     if (Date.now() - dl.last > 8000) {
-      if (++dl.tries > 6) { clearInterval(dl.timer); d.dl = null; $("#recDl").hidden = true; toast("The download stopped: no answer from the instrument."); renderRecordings(); return; }
+      if (++dl.tries > 6) { recFinish(d, false); if (dl.mode === "csv") toast("The download stopped: no answer from the instrument."); return; }
       dl.last = Date.now(); client.publish(`${P}/${d.id}/cmd`, `rec get ${dl.id} ${dl.next}`, { qos: 1 });
     }
   }, 2000);
-  $("#recDl").hidden = false; $("#recDlText").textContent = `Downloading recording #${id}…`; $("#recDlBar").style.width = "0%";
-  client.publish(`${P}/${d.id}/cmd`, `rec get ${id} 0`, { qos: 1 });
+  if (mode === "csv") { $("#recDl").hidden = false; $("#recDlText").textContent = `Downloading recording #${f.id}…`; $("#recDlBar").style.width = "0%"; }
+  client.publish(`${P}/${d.id}/cmd`, `rec get ${f.id} ${from}`, { qos: 1 });
   renderRecordings();
+}
+function recFinish(d, ok) {                    // store what arrived (even a partial top-up is worth keeping)
+  const dl = d.dl; if (!dl) return;
+  clearInterval(dl.timer); d.dl = null;
+  if (dl.mode === "csv") $("#recDl").hidden = true;
+  const got = dl.next - dl.start;
+  if (got > 0) {
+    const old = recCache.get(dl.key), base = old && old.data ? old.data : new Uint8Array(0);
+    const all = new Uint8Array(base.length + got); all.set(base, 0); let p = base.length;
+    for (const x of dl.parts) { all.set(x, p); p += x.length; }
+    recCacheSave({ key: dl.key, dev: d.id, id: dl.id, meta: { ...dl.f, bytes: Math.max(dl.f.bytes || 0, all.length) }, data: all, savedAt: Date.now() });
+  }
+  if (ok && dl.mode === "csv") recCsvFromCache(d.id, dl.key);
+  if (dl.resolve) dl.resolve(ok);
+  renderRecordings(); latestDirty = true;
 }
 function recChunk(d, buf) {
   const dl = d.dl; if (!dl || buf.length < 12) return;
@@ -1035,61 +1168,121 @@ function recChunk(d, buf) {
     return;
   }
   const body = u8.subarray(12); dl.parts.push(body.slice()); dl.next += body.length; dl.tries = 0;
-  const pct = total ? 100 * dl.next / total : 0;
-  $("#recDlBar").style.width = `${pct.toFixed(1)}%`;
-  $("#recDlText").textContent = `Downloading recording #${id}: ${fmtMB(dl.next)} of ${fmtMB(total)}`;
-  if (dl.next >= total || !body.length) {
-    clearInterval(dl.timer); d.dl = null;
-    const all = new Uint8Array(dl.next); let p = 0; for (const x of dl.parts) { all.set(x, p); p += x.length; }
-    const out = recToCsv(all, d.id);
-    $("#recDl").hidden = true;
-    if (!out) { toast("That file is not a recording this page can read."); return; }
-    download(out.name, out.csv);
-    toast(`Saved ${out.rows.toLocaleString()} samples.`);
-    renderRecordings();
+  if (dl.mode === "csv") {
+    const pct = total ? 100 * dl.next / total : 0;
+    $("#recDlBar").style.width = `${pct.toFixed(1)}%`;
+    $("#recDlText").textContent = `Downloading recording #${id}: ${fmtMB(dl.next)} of ${fmtMB(total)}`;
   }
+  if (dl.next >= total || !body.length) recFinish(d, true);
 }
-// binary recording -> CSV (format: recorder.h in the firmware)
-function recToCsv(u8, devId) {
-  if (u8.length < 64 || String.fromCharCode(u8[0], u8[1], u8[2], u8[3]) !== "UVR1") return null;
+// background top-up: every minute while the instrument is online, ask for its list, then copy what is new
+// (finished recordings first: the instrument may delete the oldest to make room)
+let recSyncAt = 0;
+function recSyncTick() {
+  const dev = current, d = dev && devices.get(dev);
+  if (!d || !d.online || transport !== "cloud" || !client || !client.connected || d.dl || !(d.state.rec >= 0)) return;
+  if (Date.now() - recSyncAt > 60000) { recSyncAt = Date.now(); recRequestList(); return; }
+  const L = d.recList; if (!L || Date.now() - (d.recListAt || 0) > 90000) return;
+  const todo = recRows(dev, L).filter(r => r.onBoard && r.have < (r.f.bytes || 0))
+    .sort((a, b) => (a.f.live - b.f.live) || (a.f.id - b.f.id));
+  // a running recording is topped up at most once a minute (right after the list), unless nothing of it is here yet
+  if (todo.length) { const r = todo[0]; if (!r.f.live || !r.have || Date.now() - recSyncAt < 8000) recFetch(d, r.f, "sync"); }
+}
+setInterval(recSyncTick, 5000);
+// binary recording -> samples (format: recorder.h in the firmware; UVR1 = 8-byte records, UVR2 = 4-byte words
+// with implied time). Returns { seq, samples: [[board_ms, pA|null, range, bias, led]], anchor: [board_ms, epoch_ms] }
+function recDecode(u8) {
+  if (u8.length < 64) return null;
+  const magic = String.fromCharCode(u8[0], u8[1], u8[2], u8[3]);
+  if (magic !== "UVR1" && magic !== "UVR2" && magic !== "UVR3") return null;
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const hs = dv.getUint16(6, true), seq = dv.getUint32(8, true);
   const startMs = dv.getUint32(32, true), startEpoch = Number(dv.getBigInt64(36, true));
-  let bias = dv.getFloat32(44, true), led = dv.getFloat32(48, true);
-  // time anchors: (board ms, epoch ms). Board ms is 30 bits in each sample; unwrap it.
-  const anchors = []; if (startEpoch > 0) anchors.push([startMs, startEpoch]);
-  let aMs = null, aLo = null;
-  const lines = ["time_utc,time_local,elapsed_s,current_pA,range,bias_V,uv_led_mA"];
-  const samples = [];
-  let wrap = 0, prev = -1;
-  for (let o = hs; o + 8 <= u8.length; o += 8) {
-    const a = dv.getUint32(o, true), b = dv.getUint32(o + 4, true);
-    if ((a & 0xFFFFFF00) >>> 0 === 0xFFFFFF00) {
-      const t = a & 0xFF, f = dv.getFloat32(o + 4, true);
-      if (t === 1) aMs = b; else if (t === 2) aLo = b;
-      else if (t === 3 && aMs != null && aLo != null) { anchors.push([aMs, b * 4294967296 + aLo]); aMs = aLo = null; }
-      else if (t === 4) samples.push(["b", f]); else if (t === 5) samples.push(["l", f]);
-      continue;
+  let bias = dv.getFloat32(44, true), led = dv.getFloat32(48, true), rng = 0;
+  let anchor = startEpoch > 0 ? [startMs, startEpoch] : null, loc = null;
+  const out = [];
+  if (magic === "UVR1") {
+    let aMs = null, aLo = null, wrap = 0, prev = -1;
+    for (let o = hs; o + 8 <= u8.length; o += 8) {
+      const a = dv.getUint32(o, true), b = dv.getUint32(o + 4, true);
+      if ((a & 0xFFFFFF00) >>> 0 === 0xFFFFFF00) {
+        const t = a & 0xFF, f = dv.getFloat32(o + 4, true);
+        if (t === 1) aMs = b; else if (t === 2) aLo = b;
+        else if (t === 3 && aMs != null && aLo != null) { anchor = [aMs, b * 4294967296 + aLo]; aMs = aLo = null; }
+        else if (t === 4) bias = f; else if (t === 5) led = f;
+        continue;
+      }
+      let ms = (a & 0x3FFFFFFF) >>> 0; if (prev >= 0 && ms + wrap < prev - 1e8) wrap += 0x40000000; ms += wrap; prev = ms;
+      out.push([ms, dv.getFloat32(o + 4, true), a >>> 30, bias, led]);
     }
-    let ms = (a & 0x3FFFFFFF) >>> 0; if (prev >= 0 && ms + wrap < prev - 1e8) wrap += 0x40000000; ms += wrap; prev = ms;
-    samples.push([ms, dv.getFloat32(o + 4, true), a >>> 30]);
+  } else if (magic === "UVR3") {             // 16-bit words: log-coded current, markers 0x8000 type (low, high)...
+    const PAY = { 1: 2, 2: 3, 3: 1, 4: 1, 5: 1, 6: 1, 7: 3 }, f32 = new DataView(new ArrayBuffer(4));
+    const fl = v => (f32.setUint32(0, v, true), f32.getFloat32(0, true));
+    let t = 0, dt = 50;
+    for (let o = hs; o + 2 <= u8.length;) {
+      const x = dv.getUint16(o, true);
+      if (x === 0x8000) {
+        if (o + 4 > u8.length) break;
+        const ty = dv.getUint16(o + 2, true), k = PAY[ty] || 0;
+        if (o + 4 + 4 * k > u8.length) break;
+        const p = i => (dv.getUint16(o + 4 + 4 * i, true) + dv.getUint16(o + 6 + 4 * i, true) * 65536);
+        if (ty === 1) { t = p(0); dt = (p(1) || 50000) / 1000; }
+        else if (ty === 2) anchor = [p(0), p(1) + p(2) * 4294967296];
+        else if (ty === 3) rng = p(0);
+        else if (ty === 4) bias = fl(p(0));
+        else if (ty === 5) led = fl(p(0));
+        else if (ty === 7) loc = [(p(0) | 0) / 1e7, (p(1) | 0) / 1e7, (p(2) | 0) === -2147483648 ? null : (p(2) | 0) / 10];
+        o += 4 + 4 * k; continue;
+      }
+      const m = x & 0x7FFF, v = x === 0xFFFF ? null : m === 0 ? 0 : (x & 0x8000 ? -1 : 1) * Math.pow(10, m / 3276.8 - 3);
+      out.push([t, v, rng, bias, led]);
+      t += dt; o += 2;
+    }
+  } else {
+    const PAY = { 1: 2, 2: 3, 3: 1, 4: 1, 5: 1, 6: 1, 7: 3 };
+    let t = 0, dt = 50;
+    for (let o = hs; o + 4 <= u8.length;) {
+      const x = dv.getUint32(o, true);
+      if ((x & 0xFFFF0000) >>> 0 === 0xFFFF0000) {
+        const ty = x & 0xFF, k = PAY[ty] || 0;
+        if (o + 4 + 4 * k > u8.length) break;
+        const p = i => dv.getUint32(o + 4 + 4 * i, true);
+        if (ty === 1) { t = p(0); dt = (p(1) || 50000) / 1000; }
+        else if (ty === 2) anchor = [p(0), p(1) + p(2) * 4294967296];
+        else if (ty === 3) rng = p(0);
+        else if (ty === 4) bias = dv.getFloat32(o + 4, true);
+        else if (ty === 5) led = dv.getFloat32(o + 4, true);
+        else if (ty === 7) loc = [dv.getInt32(o + 4, true) / 1e7, dv.getInt32(o + 8, true) / 1e7, dv.getInt32(o + 12, true) === -2147483648 ? null : dv.getInt32(o + 12, true) / 10];
+        o += 4 + 4 * k; continue;
+      }
+      out.push([t, x === 0x7FC00000 ? null : dv.getFloat32(o, true), rng, bias, led]);
+      t += dt; o += 4;
+    }
   }
-  const anc = anchors.length ? anchors[anchors.length - 1] : null;      // latest anchor (all in one board boot)
+  return { seq, samples: out, anchor, loc };
+}
+// resistance = bias / current; blank when it is not a physical resistance (no bias, no current, or the current
+// flows against the bias, i.e. noise or offset dominates)
+function resOhm(bias, pA) { if (pA == null || Math.abs(bias) < 1e-3 || Math.abs(pA) < 1e-3) return null; const r = bias / (pA * 1e-12); return r > 0 ? r : null; }
+function recToCsv(u8, devId) {
+  const r = recDecode(u8); if (!r) return null;
+  const anc = r.anchor, lines = ["time_utc,time_local,elapsed_s,resistance_ohm,current_pA,range,bias_V,uv_led_mA"];
   let first = null, n = 0;
-  for (const x of samples) {
-    if (x[0] === "b") { bias = x[1]; continue; }
-    if (x[0] === "l") { led = x[1]; continue; }
-    const [ms, pA, r] = x; if (first == null) first = ms;
+  for (const [ms, pA, rg, bias, led] of r.samples) {
+    if (first == null) first = ms;
     const ep = anc ? anc[1] + (ms - anc[0]) : null;
     const tu = ep ? new Date(ep).toISOString() : "", tl = ep ? new Date(ep - new Date(ep).getTimezoneOffset() * 60000).toISOString().replace("Z", "") : "";
-    lines.push(`${tu},${tl},${((ms - first) / 1000).toFixed(3)},${pA.toPrecision(7)},${r},${bias.toFixed(4)},${led.toFixed(2)}`);
+    const R = resOhm(bias, pA);
+    lines.push(`${tu},${tl},${((ms - first) / 1000).toFixed(3)},${R == null ? "" : R.toPrecision(6)},${pA == null ? "" : pA.toPrecision(7)},${rg},${bias.toFixed(4)},${led.toFixed(2)}`);
     n++;
   }
-  const day = anc ? new Date(anc[1] + ((first ?? anc[0]) - anc[0])).toISOString().slice(0, 16).replace(/[:T]/g, "-") : `rec${seq}`;
-  return { csv: lines.join("\n") + "\n", name: `uvchem_${devId}_rec${seq}_${day}.csv`, rows: n };
+  const day = anc && first != null ? new Date(anc[1] + (first - anc[0])).toISOString().slice(0, 16).replace(/[:T]/g, "-") : `rec${r.seq}`;
+  return { csv: lines.join("\n") + "\n", name: `uvchem_${devId}_rec${r.seq}_${day}.csv`, rows: n };
 }
 
 $("#sessLen").addEventListener("change", () => { $("#sessCustomWrap").hidden = $("#sessLen").value !== "custom"; });
+function repUpd() { const v = $("#sessRep").value; $$(".sess-rep-c").forEach(x => x.hidden = v !== "custom"); $$(".sess-rep").forEach(x => x.hidden = v === "0"); }
+$("#sessRep").addEventListener("change", repUpd);
 $("#sessLed").addEventListener("change", () => { $$(".sess-led").forEach(x => x.hidden = $("#sessLed").value !== "on"); });
 $("#idleClk").addEventListener("change", e => send(`idleclk ${e.target.checked ? 80 : 240}`));
 function lenText(min) { return min >= 60 ? `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ""}` : `${min} min`; }
@@ -1116,8 +1309,18 @@ $("#sessForm").addEventListener("submit", async e => {
     if (at) extra += ` ledat=${at}`;
     if (dur) extra += ` ledfor=${dur}`;
   }
+  let every = $("#sessRep").value, runs = 0;
+  if (every === "custom") every = parseInt($("#sessRepMin").value, 10); else every = +every;
+  if (every) {
+    if (!min) { toast("A repeating measurement needs a length (not “until stopped”)."); return; }
+    if (!(every > min && every <= 10080)) { toast(`“Every” must be longer than the measurement (${lenText(min)}) and at most a week.`); return; }
+    runs = parseInt($("#sessRuns").value || "0", 10);
+    if (!(runs >= 0 && runs <= 1000)) { toast("Number of runs: 0 (until stopped) to 1000."); return; }
+    extra += ` every=${every}${runs ? ` runs=${runs}` : ""}`;
+  }
   if (await send(`start ${min}${$("#sessZero").checked ? "" : " nozero"}${extra}`))
-    toast(min ? `Measurement started for ${lenText(min)}.` : "Measurement started. It runs until you stop it.");
+    toast(every ? `Measurement started: ${lenText(min)} every ${lenText(every)}${runs ? `, ${runs} runs` : ", until stopped"}.` :
+          min ? `Measurement started for ${lenText(min)}.` : "Measurement started. It runs until you stop it.");
 });
 $("#biasForm").addEventListener("submit", async e => {
   e.preventDefault(); const v = parseFloat($("#biasIn").value);
@@ -1199,4 +1402,448 @@ $("#logAux").addEventListener("change", () => renderLog(true));
     setTimeout(() => clearInterval(t), 15000);
   }
 })();
+
+
+// ===================================================================== cloud archive (private GitHub repository)
+// The hourly cloud job (GitHub Actions in the archive repository) copies every recording there, with the curve
+// matching results. The website reads it with a read-only token kept in this browser.
+const arch = { repo: LS.get("archRepo", ""), token: LS.get("archToken", ""), index: null, dev: null, fits: new Map(), at: 0, err: null };
+async function ghGet(path, kind = "json") {
+  const r = await fetch(`https://api.github.com/repos/${arch.repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`, {
+    headers: { Authorization: `Bearer ${arch.token}`, Accept: kind === "json-meta" ? "application/vnd.github+json" : "application/vnd.github.raw+json", "X-GitHub-Api-Version": "2022-11-28" } });
+  if (!r.ok) throw new Error(r.status === 404 ? "not found (repository name, or the job has not run yet)" : r.status === 401 ? "the token was refused" : r.status === 403 ? "no access (token permissions or rate limit)" : `GitHub answered ${r.status}`);
+  return kind === "bin" ? new Uint8Array(await r.arrayBuffer()) : r.json();
+}
+async function archLoad(force) {
+  if (!arch.repo || !arch.token || (!force && Date.now() - arch.at < 300000)) return;
+  arch.at = Date.now();
+  try {
+    let dev = recDevId();
+    if (!dev) { const dirs = await ghGet("data", "json-meta"); dev = (dirs.find(x => x.type === "dir") || {}).name; }
+    if (!dev) throw new Error("the archive has no data yet");
+    arch.index = await ghGet(`data/${dev}/index.json`); arch.dev = dev; arch.err = null;
+    if (!current) LS.set("lastDevice", dev);
+  } catch (e) { arch.err = e.message; }
+  renderRecordings(); latestDirty = true;
+}
+function archRecs(dev) {
+  if (!arch.index || arch.dev !== dev) return [];
+  return Object.values(arch.index.recs || {}).map(r => ({ id: r.id, t0: r.t0, bias: r.bias || 0, led: r.led || 0, v: r.v, bytes: r.bytes, live: 0, arch: r }));
+}
+function rowsArch(key) { const dev = key.split(":")[0]; return archRecs(dev).some(a => recKey(dev, a) === key); }
+// make sure the browser copy holds everything the archive has (pieces after what is already here)
+async function archEnsure(dev, key) {
+  const a = archRecs(dev).find(x => recKey(dev, x) === key); if (!a) return false;
+  const c = recCache.get(key), have = c && c.data ? c.data.length : 0;
+  if (have >= a.bytes) return true;
+  const parts = a.arch.parts.filter(p => p.off + p.len > have).sort((x, y) => x.off - y.off);
+  const bufs = [];
+  for (const p of parts) { const b = await ghGet(`data/${dev}/${p.file}`, "bin"); bufs.push(b.subarray(Math.max(0, have - p.off))); }
+  const add = bufs.reduce((n, b) => n + b.length, 0), all = new Uint8Array(have + add);
+  if (have) all.set(c.data, 0);
+  let o = have; for (const b of bufs) { all.set(b, o); o += b.length; }
+  recCacheSave({ key, dev, id: a.id, meta: { id: a.id, t0: a.t0, bias: a.bias, led: a.led, v: a.v, bytes: Math.max(a.bytes, all.length) }, data: all, savedAt: Date.now() });
+  return true;
+}
+async function archFits(dev, key) {
+  const a = archRecs(dev).find(x => recKey(dev, x) === key); if (!a || !a.arch.fits) return null;
+  const k = `${key}:${a.arch.updated || 0}`;
+  if (!arch.fits.has(k)) { try { arch.fits.set(k, await ghGet(`data/${dev}/${a.arch.fits}`)); } catch { arch.fits.set(k, null); } }
+  return arch.fits.get(k);
+}
+$("#archRepo").value = arch.repo; $("#archToken").value = arch.token ? "••••••••" : "";
+$("#archForm").addEventListener("submit", e => {
+  e.preventDefault();
+  arch.repo = $("#archRepo").value.trim().replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
+  const t = $("#archToken").value.trim(); if (t && !/^•+$/.test(t)) arch.token = t;
+  LS.set("archRepo", arch.repo); LS.set("archToken", arch.token); $("#archToken").value = arch.token ? "••••••••" : "";
+  archLoad(true).then(() => toast(arch.err ? "Cloud archive: " + arch.err : "Cloud archive connected."));
+});
+$("#archForget").addEventListener("click", () => { arch.token = ""; arch.index = null; LS.del("archToken"); $("#archToken").value = ""; renderRecordings(); });
+setInterval(() => archLoad(false), 60000); setTimeout(() => archLoad(true), 1500);
+
+// ===================================================================== a recording on a chart
+// recording -> points for plotting (binned to ~2000), UV LED switch marks, epoch mapping
+function recSeries(u8, what) {
+  const r = recDecode(u8); if (!r || !r.samples.length) return null;
+  const anc = r.anchor, ep = ms => anc ? anc[1] + (ms - anc[0]) : null, s0 = r.samples[0][0];
+  const toT = ms => ep(ms) ?? (Date.now() - (r.samples[r.samples.length - 1][0] - ms));
+  const n = r.samples.length, k = Math.max(1, Math.ceil(n / 2000)), pts = [], marks = [];
+  let led = r.samples[0][4];
+  for (let i = 0; i < n; i += k) {
+    let sum = 0, m = 0;
+    for (let j = i; j < Math.min(n, i + k); j++) {
+      const [ms, pA, , bias, l] = r.samples[j];
+      if (!!l !== !!led) { marks.push({ t: toT(ms), on: l > 0, label: l > 0 ? `UV on ${l.toFixed(1)} mA` : "UV off" }); led = l; }
+      const v = what === "i" ? (pA == null ? null : pA * 1e-12) : resistance(bias, pA);
+      if (v != null && isFinite(v)) { sum += v; m++; }
+    }
+    pts.push([toT(r.samples[i][0]), m ? sum / m : null]);
+  }
+  return { pts, marks, x0: toT(s0), x1: toT(r.samples[n - 1][0]), timed: !!anc, seq: r.seq };
+}
+function fitOverlay(fits, what) {               // fitted curves (cloud job) in the chart's units, resistance only
+  const out = [];
+  if (!fits || what !== "r" || fits.signal !== "resistance") return out;
+  for (const e of fits.exposures || []) {
+    const c = e.curve; if (!c || !e.t_on) continue;
+    if (c.fit) out.push({ pts: c.t.map((t, i) => [e.t_on + t * 1000, c.fit[i]]), color: css("--fit"), dash: [6, 4], width: 2 });
+    if (c.ref) out.push({ pts: c.t.map((t, i) => [e.t_on + t * 1000, c.ref[i]]), color: css("--refc"), dash: [2, 3], width: 1.6 });
+  }
+  return out;
+}
+const dayTicks = (x0, x1) => (x1 - x0 > 864e5 * 2 ? clockTicks : liveTicks)(x0, x1);
+
+// ---- dashboard widget: the latest recording (cloud archive, this browser's copy, or the instrument)
+let latestDirty = true, latestWhat = "r", latestKey = null, latestAt = 0;
+async function renderLatest() {
+  if ($('.view[data-view="live"]').hidden) return;
+  if (!latestDirty && Date.now() - latestAt < 30000) return;
+  latestDirty = false; latestAt = Date.now();
+  const dev = recDevId(), d = dev && devices.get(dev), note = $("#latestNote");
+  if (!dev) { note.textContent = "No instrument selected."; return; }
+  const rows = recRows(dev, d && d.online ? d.recList : null);
+  if (!rows.length) { latestAt = 0; note.textContent = "No recordings yet. Every measurement is recorded; start one on the Control page."; plot($("#latestChart"), [{ pts: [], empty: "No recordings yet" }], 0, 1, "Ω", dayTicks); return; }
+  // newest recording whose data is here (or can be fetched from the archive); else the newest, with a note
+  let row = rows[0];
+  for (const r of rows.slice(0, 6)) {
+    try { await archEnsure(dev, r.key); } catch {}
+    const cc = recCache.get(r.key); if (cc && cc.data && cc.data.length >= 72) { row = r; break; }
+  }
+  latestKey = row.key;
+  const c = recCache.get(row.key);
+  const t0 = row.f.t0 > 0 ? new Date(row.f.t0).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : `#${row.f.id}`;
+  $("#latestTag").textContent = `${t0}${row.f.live && d && d.online ? ", recording" : ""}`;
+  if (!c || !c.data || c.data.length < 72) { latestAt = 0;
+    const msg = d && d.online ? "Copying the newest recording from the instrument…" : "This recording is not in this browser or the cloud archive yet.";
+    plot($("#latestChart"), [{ pts: [], empty: msg }], 0, 1, "Ω", dayTicks); note.textContent = ""; return; }
+  const sr = recSeries(c.data, latestWhat); if (!sr) return;
+  const fits = await archFits(dev, row.key);
+  const series = [{ pts: sr.pts, color: css("--uv"), gap: 5000, empty: latestWhat === "r" ? "No valid resistance in this recording (bias below 1 mV, or the current against the bias)" : null }, ...fitOverlay(fits, latestWhat)];
+  plot($("#latestChart"), series, sr.x0, Math.max(sr.x1, sr.x0 + 1000), latestWhat === "i" ? "A" : "Ω", dayTicks, null, sr.marks);
+  const fitTxt = fits && fits.exposures && fits.exposures.length ? fitSummary(fits.exposures[fits.exposures.length - 1]) : "";
+  note.textContent = `Recording #${sr.seq}, ${recDuration(c.data.length, row.f.v)}${sr.timed ? "" : " (time of day not known)"}. ` +
+    `${sr.marks.length ? "Dashed lines: UV LED on / off. " : ""}${fitTxt}`;
+}
+$$("[data-lplot]").forEach(b => b.addEventListener("click", () => { latestWhat = b.dataset.lplot; $$("[data-lplot]").forEach(x => x.classList.toggle("seg-on", x === b)); latestDirty = true; renderLatest(); }));
+setInterval(renderLatest, 5000);
+function fitSummary(e) {
+  if (!e || e.skipped || !e.params) return e && e.skipped ? `Last exposure not matched: ${e.skipped}.` : "";
+  const p = e.params, bits = [];
+  if (p.tau != null) bits.push(`τ = ${p.tau.toPrecision(3)} s`);
+  if (e.s != null) bits.push(`rate factor s = ${e.s.toPrecision(3)}`);
+  if (e.r2_fit != null) bits.push(`R² ${e.r2_fit.toFixed(3)}`);
+  if (e.concentration != null) bits.push(`≈ ${e.concentration.toPrecision(3)} ${e.concentration_unit || ""}`.trim());
+  return `Last exposure: ${bits.join(", ")}.`;
+}
+
+// ---- Recordings page: one recording on a chart, with the matching results under it
+let recViewKey = null, recViewWhat = "r";
+async function recOpen(key) {
+  recViewKey = key; $("#recView").hidden = false; $("#recViewNote").textContent = "Loading…";
+  $("#recView").scrollIntoView({ behavior: "smooth", block: "start" });
+  const dev = key.split(":")[0], d = devices.get(dev);
+  try { await archEnsure(dev, key); } catch (e) { toast("Cloud archive: " + e.message); }
+  const row = recRows(dev, d && d.online ? d.recList : null).find(r => r.key === key);
+  const c = recCache.get(key);
+  if (row && d && d.online && row.onBoard && (!c || !c.data || c.data.length < row.f.bytes) && !d.dl) {
+    await new Promise(res => { recFetch(d, row.f, "sync"); d.dl.resolve = res; });
+  }
+  drawRecView();
+}
+async function drawRecView() {
+  if (!recViewKey) return;
+  const key = recViewKey, dev = key.split(":")[0], c = recCache.get(key);
+  if (!c || !c.data) { $("#recViewNote").textContent = "This recording's data is not available here."; return; }
+  const sr = recSeries(c.data, recViewWhat); if (!sr) { $("#recViewNote").textContent = "This recording has no samples yet."; return; }
+  const fits = await archFits(dev, key);
+  $("#recViewTitle").textContent = `Recording #${sr.seq}` + (c.meta && c.meta.t0 > 0 ? `, ${new Date(c.meta.t0).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : "");
+  plot($("#recChart"), [{ pts: sr.pts, color: css("--uv"), gap: 5000 }, ...fitOverlay(fits, recViewWhat)], sr.x0, Math.max(sr.x1, sr.x0 + 1000),
+       recViewWhat === "i" ? "A" : "Ω", dayTicks, null, sr.marks);
+  $("#recViewNote").textContent = `${recDuration(c.data.length, c.meta && c.meta.v)} of data. ${sr.marks.length ? "Dashed vertical lines: UV LED on / off. " : ""}` +
+    (fits ? "Dashed curve: fitted model; dotted: matched reference." : "");
+  renderFits(fits);
+}
+function renderFits(fits) {
+  const t = $("#fitTable"), note = $("#fitNote");
+  if (!fits) { t.hidden = true; note.textContent = arch.repo ? "No matching results yet: the hourly cloud job adds them after it has processed this recording." : "Matching results come from the cloud job. Connect the cloud archive above to see them."; return; }
+  const ex = fits.exposures || [];
+  note.textContent = `${ex.length} exposure${ex.length === 1 ? "" : "s"} (UV LED on periods). Model ${fits.model} on ${fits.normalize} ${fits.signal}` +
+    `${fits.ref_version ? `; reference v${fits.ref_version} “${fits.ref_name || ""}”` : "; no reference curve stored"}; computed ${new Date(fits.computed).toLocaleString()}.`;
+  const pn = [...new Set(ex.flatMap(e => Object.keys(e.params || {})))];
+  const f = (v, d = 3) => v == null ? "" : typeof v === "number" ? (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : v.toPrecision(d)) : esc(String(v));
+  setHTML(t, `<thead><tr><th>#</th><th>UV on</th><th>Length</th>${pn.map(k => `<th>${esc(k)}</th>`).join("")}<th>R² fit</th><th>Initial slope /s</th><th>t₉₀</th><th>Rate factor s</th><th>R² ref.</th><th>Concentration</th></tr></thead><tbody>` +
+    ex.map(e => `<tr><td>${e.n}</td><td>${e.t_on ? new Date(e.t_on).toLocaleTimeString([], { hour12: false }) : ""}</td><td>${e.duration_s != null ? e.duration_s.toFixed(0) + " s" : ""}${e.ended ? "" : " (on)"}</td>` +
+      (e.skipped || e.fit_error ? `<td colspan="${pn.length + 7}" class="fit-skip">${esc(e.skipped || e.fit_error)}</td>` :
+      pn.map(k => `<td>${f((e.params || {})[k])}</td>`).join("") +
+      `<td>${f(e.r2_fit, 4)}</td><td>${f(e.initial_slope_per_s)}</td><td>${e.t90_s != null ? e.t90_s.toFixed(1) + " s" : ""}</td><td>${f(e.s)}</td><td>${f(e.r2_template, 4)}</td>` +
+      `<td>${e.concentration != null ? f(e.concentration) + " " + esc(e.concentration_unit || "") : e.concentration_error ? "formula error" : ""}</td>`) + `</tr>`).join("") + "</tbody>");
+  t.hidden = !ex.length;
+}
+$$("[data-rplot]").forEach(b => b.addEventListener("click", () => { recViewWhat = b.dataset.rplot; $$("[data-rplot]").forEach(x => x.classList.toggle("seg-on", x === b)); drawRecView(); }));
+$("#recViewClose").addEventListener("click", () => { recViewKey = null; $("#recView").hidden = true; });
+$("#recViewCsv").addEventListener("click", () => { if (recViewKey) { const dev = recViewKey.split(":")[0]; recGetCsv(dev, devices.get(dev), recViewKey); } });
+
+// ===================================================================== dashboard widgets
+function renderDash(d, s) {
+  if ($('.view[data-view="live"]').hidden) return;
+  const on = d && d.online, run = s.sess === 1;
+  $("#wLiveTag").textContent = !d ? "" : !on ? "offline" : run ? "live" : s.swait ? "waiting" : "idle";
+  $("#wLiveTag").className = "w-tag" + (on && run ? " is-live" : "");
+  // status chips under the title
+  const chips = [];
+  if (on && s.rssi != null) chips.push(`<span class="chip muted">Wi-Fi ${s.rssi} dBm</span>`);
+  if (s.fsfree) chips.push(`<span class="chip muted">${Math.max(0, Math.floor((s.fsfree - 786432) / (s.fw && !/^10\.[0-5]\./.test(s.fw) ? 155000 : 300000)))} h of storage left</span>`);
+  if (s.glat != null) chips.push(`<a class="chip" href="${osmLink(s.glat, s.glon)}" target="_blank" rel="noopener">${pinSvg}${fmtLat(s.glat)}, ${fmtLon(s.glon)} · ${s.glive ? `GPS fix${s.gsat > 0 ? `, ${s.gsat} satellites` : ""}` : s.gman ? "fixed position" : "last GPS fix"}</a>`);
+  setHTML($("#devChips"), chips.join(""));
+  // UV LED tile
+  const led = !!s.led, tile = $("#wLedTile"), mA = s.ledmA || 0;
+  tile.classList.toggle("on", led); tile.setAttribute("aria-pressed", led ? "true" : "false"); tile.disabled = !on;
+  $("#wLedTitle").textContent = led ? "UV LED on" : "UV LED off";
+  $("#wLedHint").textContent = !on ? "offline" : led ? "tap to turn off" : "tap to turn on";
+  $("#wLedSub").textContent = mA ? `${mA.toFixed(1)} mA · 272 nm` : "272 nm";
+  $("#wLedIrr").textContent = mA ? `≈ ${irrText(mA)}` : "";
+  // measurement tile: ring, time, run details
+  const total = (s.slen || 0) * 60000, left = run && d.sessEnd ? Math.max(0, d.sessEnd - Date.now()) : 0;
+  let frac = run ? (d.sessEnd && total ? 1 - left / total : 1) : 0;
+  if (!run && s.swait && s.severy) frac = 1 - ((s.snext || 0) * 1000) / (s.severy * 60000 - total || 1);
+  $("#wSessRing").setAttribute("stroke-dasharray", `${(Math.min(1, Math.max(0, frac)) * 264).toFixed(1)} 264`);
+  $("#wSessRing").classList.toggle("wait", !run && !!s.swait);
+  const hm = ms => { const m = Math.ceil(ms / 60000); return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`; };
+  $("#wSessTime").textContent = !d || !on ? "—" : run ? (d.sessEnd ? hm(left) : "∞") : s.swait ? hm((s.snext || 0) * 1000) : "idle";
+  $("#wSessText").textContent = !d ? "" : !on ? "instrument offline" : run ? (d.sessEnd ? `left of ${lenText(s.slen)}` : "until you stop it") : s.swait ? "until the next run" : "not measuring";
+  $("#wSessTag").textContent = !on ? "offline" : run ? "running" : s.swait ? "waiting" : "idle";
+  $("#wSessTag").className = "w-tag" + (on && run ? " is-live" : "");
+  $("#wRun").textContent = s.severy ? (s.sruns ? `${s.srun} of ${s.sruns}` : `${s.srun}`) : run ? "single" : "—";
+  $("#wRep").textContent = s.severy ? `every ${lenText(s.severy)}` : "none";
+  $("#wLedPlan").textContent = !(s.sled > 0) ? "off" : (!s.sledat && !s.sledfor) ? `${s.sled.toFixed(1)} mA, whole run` : `min ${s.sledat || 0}–${s.sledfor ? (s.sledat || 0) + s.sledfor : "end"}, ${s.sled.toFixed(1)} mA`;
+  $("#wNext").textContent = s.swait ? nextRunText(s).replace(/^Run \d+( of \d+)? starts at /, "") : s.severy && run && d.sessEnd ? new Date(Date.now() - (s.sel || 0) * 1000 + s.severy * 60000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
+  $("#wSessStart").disabled = !on || run || !!s.swait; $("#wSessStop").disabled = !on || (!run && !s.swait);
+  // controls
+  const sw = $("#wLedSw"); if (document.activeElement !== sw) sw.checked = led; sw.disabled = !on;
+  $("#cLedNote").textContent = led ? (run && s.sled > 0 ? "on, by the run's schedule" : "on") : "off";
+  const sl = $("#cLedmA"); if (s.ledmax) sl.max = Math.floor(s.ledmax * 2) / 2;
+  if (!sl.matches(":active") && document.activeElement !== sl && mA) sl.value = mA;
+  ledSliderText();
+  const bs = $("#cBias"); if (!bs.matches(":active") && document.activeElement !== bs && s.tgt != null) bs.value = s.tgt;
+  $("#cBiasVal").textContent = `${(+bs.value).toFixed(3)} V`; bs.disabled = !on;
+  const au = $("#cAuto"); if (document.activeElement !== au) au.checked = !!s.auto; au.disabled = !on;
+  const rs = s.ranges || []; $("#cAutoNote").textContent = rs.length ? `now ${rangeLabel(rs[s.r])}` : "—";
+  sl.disabled = !on;
+  setHTML($("#wWifi"), on && s.rssi != null ? `${bars(s.rssi)} <span>${s.rssi} dBm</span>` : on ? "connected" : "—");
+  renderEvents(d); renderLoc(d, s); renderRuns(d); drawRes(d);
+  latestDirty = latestDirty || (d && d.recListAt && d.recListAt > latestAt);
+}
+// ---- UV LED irradiance (estimate): datasheet flux scaled with current, 150° beam (cos^m law, m = 0.513), on axis
+function irrMWcm2(mA) {
+  const flux = +LS.get("irrFlux", 2) * mA / 40, dcm = +LS.get("irrDist", 10) / 10, m = 0.5128;
+  return flux * (m + 1) / (2 * Math.PI) / (dcm * dcm);
+}
+function irrText(mA) { const e = irrMWcm2(mA); return `${e >= 1 ? e.toFixed(2) : e >= 0.1 ? e.toFixed(3) : e.toPrecision(2)} mW/cm² at ${+LS.get("irrDist", 10)} mm`; }
+function ledSliderText() { const v = +$("#cLedmA").value; $("#cLedVal").textContent = `${v.toFixed(1)} mA`; $("#cLedIrr").textContent = `≈ ${irrText(v).replace(/ at .*/, "")}`; }
+$("#cLedmA").addEventListener("input", ledSliderText);
+$("#cLedmA").addEventListener("change", e => send(`led ${(+e.target.value).toFixed(1)}`));
+$("#cBias").addEventListener("input", e => { $("#cBiasVal").textContent = `${(+e.target.value).toFixed(3)} V`; });
+$("#cBias").addEventListener("change", e => send("b" + (+e.target.value).toFixed(4)));
+$("#cAuto").addEventListener("change", e => send(e.target.checked ? "m1" : "m0"));
+$("#wLedSw").addEventListener("change", e => send(e.target.checked ? "led1" : "led0"));
+$("#wLedTile").addEventListener("click", () => { const d = current && devices.get(current); if (d) send(d.state.led ? "led0" : "led1"); });
+$("#irrDist").value = LS.get("irrDist", 10); $("#irrFlux").value = LS.get("irrFlux", 2);
+$("#irrForm").addEventListener("submit", e => {
+  e.preventDefault(); const dd = +$("#irrDist").value, ff = +$("#irrFlux").value;
+  if (!(dd > 0) || !(ff > 0)) { toast("Enter a distance in mm and the LED output in mW."); return; }
+  LS.set("irrDist", dd); LS.set("irrFlux", ff); toast(`Saved. At 10 mA: ≈ ${irrText(10)}.`); render();
+});
+// ---- resistance mini chart (last 10 min, UV LED periods shaded)
+function drawRes(d) {
+  const cv = $("#resChart"); if (!cv) return;
+  const all = d ? d.samples : [], x1 = Date.now(), x0 = x1 - 600000, b = d && d.state.bias;
+  let lo = 0, hi = all.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (all[mid][0] < x0) lo = mid + 1; else hi = mid; }
+  const pts = all.slice(lo).map(p => [p[0], resistance(b, p[1])]);
+  plot(cv, [{ pts, color: css("--ink"), gap: 1500, join: 120000, width: 2, empty: !pts.length ? "No live data in the last 10 minutes" : "Resistance needs a bias of at least 1 mV" }], x0, x1, "Ω", liveTicks, null, d && d.ledMarks);
+}
+setInterval(() => { const d = current && devices.get(current); if (!$('.view[data-view="live"]').hidden) drawRes(d); }, 2000);
+function resSubText(d, s, R) {
+  const bias = s.bias != null ? `bias ${volts(s.bias)}` : "";
+  const ms = d && d.ledMarks, lastOn = ms && [...ms].reverse().find(m => m.on);
+  if (R != null && s.led && lastOn && d.samples.length) {      // change since the UV LED came on
+    const before = d.samples.filter(p => p[0] < lastOn.t && p[0] > lastOn.t - 30000);
+    if (before.length) { const r0 = resistance(s.bias, before.reduce((a, p) => a + p[1], 0) / before.length);
+      if (r0) { const pc = (R / r0 - 1) * 100; return `${pc >= 0 ? "+" : "−"}${Math.abs(pc).toFixed(1)} % since UV on · ${bias}`; } }
+  }
+  return R == null && s.bias != null && Math.abs(s.bias) < 1e-3 ? "needs a sensor bias of at least 1 mV" : `bias ÷ current${bias ? " · " + bias : ""}`;
+}
+// ---- events
+const EV_RULES = [
+  [/^# MEASUREMENT (started|resumed after a restart): (.*?)(, bias| zeroing|$)/, m => `<b>Measurement ${m[1] === "started" ? "started" : "resumed"}</b>, ${esc(m[2])}`],
+  [/^# MEASUREMENT stopped \((.*?)\)/, m => `<b>Measurement stopped</b> (${esc(m[1])})`],
+  [/^# MEASUREMENT waiting: (.*)/, m => esc(m[1].replace(/^run/, "Run"))],
+  [/^# MEASUREMENT all (\d+) runs done/, m => `<b>All ${m[1]} runs done</b>`],
+  [/^# MEASUREMENT repeats cancelled/, () => "Repeats cancelled"],
+  [/^# ZERO .*done|^# ZERO all ranges/i, () => "Zeroing done"],
+  [/^# REC recording #(\d+) started/, m => `Recording #${m[1]} started`],
+  [/^# GPS fix: (.*)/, m => `GPS fix: ${esc(m[1])}`],
+  [/^# The firmware restarted itself: (.*)/, m => `<b>Restarted itself</b>: ${esc(m[1])}`],
+  [/^— instrument RESTARTED/, () => "<b>Instrument restarted</b>"],
+  [/^— instrument lost Wi-Fi/, () => "Wi-Fi dropped and came back"],
+  [/^— instrument went OFFLINE|^— no data from the instrument/, () => "<b>Instrument offline</b>"],
+  [/^— instrument back online/, () => "Instrument back online"],
+];
+function evNote(d, text) {
+  for (const [re, f] of EV_RULES) { const m = text.match(re); if (m) { evAdd(d, f(m)); break; } }
+}
+function evAdd(d, html) { (d.events = d.events || []).push({ t: Date.now(), html }); if (d.events.length > 40) d.events.shift(); }
+function renderEvents(d) {
+  const ev = d && d.events || [];
+  setHTML($("#evList"), ev.length ? ev.slice(-7).reverse().map(e => `<li><span class="ev-t">${new Date(e.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span><span>${e.html}</span></li>`).join("")
+    : `<li class="ev-empty">Events appear here as they happen: runs starting and ending, the UV LED switching, Wi-Fi drops, restarts.</li>`);
+}
+// ---- location
+const pinSvg = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>`;
+const fmtLat = v => `${Math.abs(v).toFixed(4)}° ${v >= 0 ? "N" : "S"}`, fmtLon = v => `${Math.abs(v).toFixed(4)}° ${v >= 0 ? "E" : "W"}`;
+const osmLink = (la, lo) => `https://www.openstreetmap.org/?mlat=${la.toFixed(6)}&mlon=${lo.toFixed(6)}#map=17/${la.toFixed(5)}/${lo.toFixed(5)}`;
+let mapAt = "";
+function renderLoc(d, s) {
+  const has = s && s.glat != null;
+  $("#locW").hidden = !(has || (s && s.gon));          // no tile while GPS is off and no fixed position is set
+  const gs = $("#cGps"); if (document.activeElement !== gs) gs.checked = !!(s && s.gon); gs.disabled = !(d && d.online) || !s || s.gon == null;
+  $("#cGpsNote").textContent = !s || s.gon == null ? "needs firmware 10.6.1" : s.gon ? `on: ${s.gst || "starting"}` : "off: no extra power used";
+  $("#locTag").textContent = !d ? "—" : !has ? (s.gst || "no position") : s.glive ? "GPS fix" : s.gman ? "fixed position" : "last GPS fix";
+  $("#locLink").hidden = !has; $("#mapEmpty").hidden = has;
+  if (has) {
+    $("#locLink").href = osmLink(s.glat, s.glon);
+    const key = `${s.glat.toFixed(5)},${s.glon.toFixed(5)}`;
+    if (key !== mapAt) {                         // OpenStreetMap's embeddable map: no account or key needed
+      mapAt = key; const dLa = 0.0025, dLo = 0.005;
+      let fr = $("#mapFrame");
+      if (!fr) { fr = document.createElement("iframe"); fr.id = "mapFrame"; fr.title = "Instrument location map"; fr.loading = "lazy"; fr.referrerPolicy = "no-referrer"; $("#mapBox").appendChild(fr); }
+      fr.src = `https://www.openstreetmap.org/export/embed.html?bbox=${s.glon - dLo},${s.glat - dLa},${s.glon + dLo},${s.glat + dLa}&layer=mapnik&marker=${s.glat},${s.glon}`;
+    }
+  } else { const fr = $("#mapFrame"); if (fr) { fr.remove(); mapAt = ""; } }
+  $("#locNote").textContent = !has ? (s && s.gst ? `GPS: ${s.gst}.` : "") :
+    `${fmtLat(s.glat)}, ${fmtLon(s.glon)}${s.galt != null ? `, ${s.galt.toFixed(0)} m` : ""}. ${s.glive ? `Live GPS fix${s.gsat > 0 ? ` from ${s.gsat} satellites` : ""}.` : s.gman ? "Set by hand (no satellite fix)." : `Last GPS fix, ${uptime(s.gage)} ago.`} Map © OpenStreetMap contributors.`;
+  // Control page
+  setHTML($("#cLocState"), !d ? "—" : has ? `<b>${fmtLat(s.glat)}, ${fmtLon(s.glon)}</b> (${s.glive ? "GPS fix" : s.gman ? "fixed position" : "last GPS fix"}). GPS: ${esc(s.gst || "?")}.` : s.gst ? `No position. GPS: ${esc(s.gst)}.` : "Needs firmware 10.6.0 or newer.");
+}
+$("#cGps").addEventListener("change", e => send(e.target.checked ? "gps on" : "gps off"));
+$("#locForm").addEventListener("submit", e => {
+  e.preventDefault(); const la = +$("#locLat").value, lo = +$("#locLon").value;
+  if (!(la >= -90 && la <= 90 && lo >= -180 && lo <= 180) || $("#locLat").value === "" || $("#locLon").value === "") { toast("Enter a latitude (−90 to 90) and a longitude (−180 to 180)."); return; }
+  send(`gps set ${la.toFixed(6)},${lo.toFixed(6)}`);
+});
+$("#locHere").addEventListener("click", () => {
+  if (!navigator.geolocation) { toast("This browser cannot give its location."); return; }
+  navigator.geolocation.getCurrentPosition(p => {
+    $("#locLat").value = p.coords.latitude.toFixed(6); $("#locLon").value = p.coords.longitude.toFixed(6);
+    toast(`This device is at ${fmtLat(p.coords.latitude)}, ${fmtLon(p.coords.longitude)} (±${Math.round(p.coords.accuracy)} m). Press “Set fixed position” to use it.`);
+  }, err => toast("No location: " + err.message), { enableHighAccuracy: true, timeout: 15000 });
+});
+// ---- recent runs (instrument list + browser copies + cloud archive, with the archive's matching results)
+let runsAt = 0;
+function renderRuns(d) {
+  if (!d || Date.now() - runsAt < 4000) return; runsAt = Date.now();
+  const dev = d.id, rows = recRows(dev, d.online ? d.recList : null).slice(0, 6);
+  if (!rows.length) { setHTML($("#runRows"), `<tr><td colspan="9" class="muted">No recordings yet. Every measurement is recorded.</td></tr>`); return; }
+  const live = d.state && d.state.rec === 2 ? d.state.recid : null;
+  setHTML($("#runRows"), rows.map(r => {
+    const f = r.f, a = archRecs(dev).find(x => recKey(dev, x) === r.key), fit = runFit(dev, r.key);
+    const c = recCache.get(r.key);
+    if (c && c.data && c.loc === undefined) { try { c.loc = (recDecode(c.data) || {}).loc || null; } catch { c.loc = null; } }
+    const loc = (a && a.arch.loc) || (c && c.loc);
+    const t0 = f.t0 > 0 ? new Date(f.t0).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : `#${f.id}`;
+    const isLive = f.id === live && r.onBoard;
+    return `<tr><td><b>${t0}</b></td><td>${recDuration(f.bytes || 0, f.v)}</td><td>${f.bias ? volts(f.bias) : "—"}</td><td>${f.led ? `${(+f.led).toFixed(1)} mA` : "off"}</td>` +
+      `<td>${loc ? `<a href="${osmLink(loc[0], loc[1])}" target="_blank" rel="noopener">${loc[0].toFixed(4)}, ${loc[1].toFixed(4)}</a>` : `<span class="muted">—</span>`}</td>` +
+      `<td class="num">${fit && fit.tau != null ? fit.tau.toPrecision(3) + " s" : "—"}</td><td class="num">${fit && fit.s != null ? fit.s.toPrecision(3) + "×" : "—"}</td>` +
+      `<td><span class="pill${isLive ? " pill-led" : ""}">${isLive ? "Recording" : a ? "In archive" : r.onBoard ? "On instrument" : "In this browser"}</span></td>` +
+      `<td><a href="#recordings" data-runview="${esc(r.key)}">View</a></td></tr>`;
+  }).join(""));
+}
+const runFits = new Map();
+function runFit(dev, key) {                       // last exposure's τ and s from the archive (fetched once per update)
+  const a = archRecs(dev).find(x => recKey(dev, x) === key); if (!a || !a.arch.fits) return null;
+  const k = `${key}:${a.arch.updated || 0}`;
+  if (!runFits.has(k)) { runFits.set(k, null); archFits(dev, key).then(f => { const ok = (f && f.exposures || []).filter(e => e.params); if (ok.length) { const e = ok[ok.length - 1]; runFits.set(k, { tau: e.params.tau, s: e.s }); runsAt = 0; } }); }
+  return runFits.get(k);
+}
+$("#runRows").addEventListener("click", e => { const a = e.target.closest("[data-runview]"); if (a) { setTimeout(() => recOpen(a.dataset.runview), 50); } });
+// ---- quick actions
+$$("[data-qa]").forEach(b => b.addEventListener("click", async () => {
+  const d = current && devices.get(current); if (!d || !d.online) { toast("The instrument is offline."); return; }
+  const mA = +$("#cLedmA").value || 10, q = b.dataset.qa;
+  if (q === "zero") { if (await confirmBox("Zero all ranges? Keep the sensor connected and dark; it takes about 30 s.", "Zero")) send("Z"); return; }
+  const cmd = q === "test" ? `start 30 led=${mA.toFixed(1)} ledat=5 ledfor=10` : `start 120 led=${mA.toFixed(1)} ledat=5 ledfor=10 every=240`;
+  const what = q === "test" ? `a 30 min test with the UV LED at ${mA.toFixed(1)} mA from minute 5 to 15` : `2 h runs every 4 h until stopped, UV LED at ${mA.toFixed(1)} mA from minute 5 to 15`;
+  if (await confirmBox(`Start ${what}?${d.state.sess === 1 || d.state.swait ? " This replaces the current measurement." : ""}`, "Start")) send(cmd);
+}));
+$("#wSessStart").addEventListener("click", async () => {
+  const d = current && devices.get(current); if (!d) return;
+  const len = d.state.slen;
+  if (await confirmBox(`Start a measurement${len ? ` for ${lenText(len)}` : ""} with the last settings? (Length, bias, UV LED and repeats are set on the Control page.)`, "Start")) send("start");
+});
+$("#wSessStop").addEventListener("click", async () => {
+  const s = (current && devices.get(current) || {}).state || {};
+  if (await confirmBox(s.severy ? "Stop, and cancel the remaining repeats? The instrument goes idle." : "Stop the measurement? The instrument goes idle.", "Stop")) send("stop");
+});
+
+// ===================================================================== reference curve (stored on the instrument)
+const refState = { parts: {}, curve: null };
+function renderRef(d, s) {
+  if ($('.view[data-view="control"]').hidden) return;
+  setHTML($("#refState"), !d ? "—" : s.refv == null ? "Needs firmware 10.5.3 or newer." : !s.refv ? "<b>No reference curve stored yet.</b> Upload one below." :
+    `<b>Version ${s.refv}</b>, ${s.refn} points${refState.curve && refState.curve.v === s.refv ? `: “${esc(refState.curve.name)}”${refState.curve.saved ? `, stored ${new Date(refState.curve.saved).toLocaleDateString()}` : ""}` : ""}.`);
+  $("#refSend").disabled = !(d && d.online); $("#refLoad").disabled = !(d && d.online && s.refv);
+}
+function refPiece(d, text) {
+  let j; try { j = JSON.parse(text); } catch { return; }
+  if (j.part === 0) refState.parts = {};
+  refState.parts[j.part] = j;
+  if (Object.keys(refState.parts).length >= j.of) {
+    const ps = Object.keys(refState.parts).sort((a, b) => a - b).map(k => refState.parts[k]);
+    refState.curve = { v: j.v, name: j.name, saved: j.saved, pts: ps.flatMap(p => p.pts) };
+    drawRef(); render();
+  }
+}
+function drawRef() {
+  const c = refState.curve, cv = $("#refChart"); if (!c || !c.pts.length) return;
+  const t = c.pts.map(p => p[0]);
+  plot(cv, [{ pts: c.pts.map(p => [p[0] * 1000, p[1]]), color: css("--refc") }], t[0] * 1000, t[t.length - 1] * 1000 || 1000, "", (a, b) => {
+    const span = (b - a) / 1000, step = [1, 2, 5, 10, 20, 30, 60, 120, 300, 600].find(x => span / x <= 6) || 1200, out = [];
+    for (let v = Math.ceil(a / 1000 / step) * step; v * 1000 <= b; v += step) out.push([v * 1000, `${v} s`]);
+    return out;
+  });
+}
+$("#refLoad").addEventListener("click", () => send("ref get"));
+$("#refForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const file = $("#refFile").files[0]; if (!file) { toast("Choose the reference CSV first."); return; }
+  const pts = [];
+  for (const line of (await file.text()).split(/\r?\n/)) {
+    const m = line.split(/[,;\t ]+/).map(Number);
+    if (m.length >= 2 && isFinite(m[0]) && isFinite(m[1]) && line.trim() && !/[a-df-z]/i.test(line)) pts.push([m[0], m[1]]);
+  }
+  if (pts.length < 2) { toast("No numeric time,value rows found in that file."); return; }
+  if (pts.length > 4000) { toast(`${pts.length} points: the instrument keeps at most 4000. Thin the curve first.`); return; }
+  const name = ($("#refName").value.trim() || file.name.replace(/\.[^.]+$/, "")).replace(/[|"\\]/g, "").slice(0, 46);
+  if (!(await confirmBox(`Store “${name}” (${pts.length} points) on the instrument as the new reference curve? It replaces the current one for all matching from now on.`, "Store"))) return;
+  const lines = []; let cur = "";
+  for (const [t, v] of pts) { const p = `${+t.toPrecision(7)},${+v.toPrecision(7)}`; if (cur.length + p.length + 1 > 180) { lines.push(cur); cur = ""; } cur += (cur ? ";" : "") + p; }
+  if (cur) lines.push(cur);
+  await send(`refnew ${name}`, true);
+  for (let i = 0; i < lines.length; i++) {
+    await send(`refadd ${lines[i]}`, true); await new Promise(r => setTimeout(r, 140));
+    if (i % 10 === 0) toast(`Sending the reference: ${Math.round(100 * i / lines.length)} %`);
+  }
+  await send("refend", true);
+  toast("Reference sent. The instrument confirms it in the Console.");
+  setTimeout(() => send("ref get", true), 2500);
+});
+
+// ===================================================================== console: click a command to use it
+$$(".cmd-ins").forEach(b => b.addEventListener("click", () => {
+  const raw = b.dataset.cmdins.split(" / ")[0].split(" … ")[0], inp = $("#cmdIn");
+  const ph = raw.indexOf("<");
+  inp.value = ph >= 0 ? raw.slice(0, ph) : raw; inp.focus();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+}));
 })();

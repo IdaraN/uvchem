@@ -81,6 +81,18 @@ Create a channel with fields 1–8 ticked. The instrument needs the **Write API 
 For the website, either make the channel public, or type its **Read API Key** under *History → History source*.
 That key stays in your browser only. Do not put a read key in `config.js`, because that file is public.
 
+## Cloud archive and curve matching (site 20261213b)
+The Recordings page can read the private `uvchem-data` repository that the hourly GitHub Actions job fills (see that repository's SETUP.md). Open *Cloud archive (GitHub)*, enter the repository (`owner/uvchem-data`) and a **fine-grained, read-only** token for that one repository (Contents: Read). The token is kept in that browser only, never in this public site.
+
+With it, every recording opens in any browser, even while the instrument is offline. **View** draws the recording with the UV LED switching marked and, under it, the curve-matching results for each exposure (τ, rate factor s against the reference, R², t₉₀, concentration if a formula is set). The fitted model is drawn dashed; the matched reference is dotted.
+
+The reference curve is stored on the instrument: Control → Reference curve → choose a CSV of `seconds since UV on, value` → *Store on the instrument*.
+
+## Dashboard, irradiance and location (site 20261213d, firmware 10.6.0)
+- The dashboard shows resistance as the main number, a UV LED tile (orange while on; tap to switch), the measurement countdown with run and repeat details, controls (UV LED switch, LED current and bias sliders, auto-range), recent events, quick actions, the live chart, the instrument's location on a map, details, recent runs, and the latest recording.
+- **Irradiance** next to the LED current is an estimate: the datasheet output (2 mW at 40 mA, 150° beam), scaled with current, on the LED's axis at the distance set on the Control page (UV LED → "LED to sensor"). Replace the 2 mW with a radiometer reading if you have one.
+- **Location** comes from the board's GPS (active antenna on the GPS connector; firmware needs the XPowersLib library) or from a fixed position set on the Control page ("Use this device's location" fills it from the phone or laptop). The map is OpenStreetMap's embeddable map: no account or key.
+
 ## Releasing new firmware
 1. In `config.h`, raise `FW_VERSION`, for example to `"10.0.1"`.
 2. Arduino IDE: **Sketch → Export Compiled Binary.** Take `picoammeter_s3.ino.bin` from the build folder

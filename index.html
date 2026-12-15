@@ -8,8 +8,8 @@
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wdth,wght@75..100,400..700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="assets/style.css?v=20261211a">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/style.css?v=20261214a">
 </head>
 <body>
 
@@ -25,11 +25,11 @@
     <form id="signinForm" class="form" autocomplete="on">
       <label class="field" id="hostField">
         <span>Broker address</span>
-        <input name="host" id="inHost" placeholder="x1a2b3c4.ala.us-east-1.emqxsl.com" autocomplete="off" spellcheck="false">
+        <input name="host" id="inHost" placeholder="x1a2b3c4.ala.us-east-1.emqxsl.com" autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" inputmode="url">
       </label>
       <label class="field">
         <span>Username</span>
-        <input name="username" id="inUser" autocomplete="username" spellcheck="false" required>
+        <input name="username" id="inUser" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" required>
       </label>
       <label class="field">
         <span>Password</span>
@@ -61,81 +61,165 @@
       <span class="site-name">UV-Chem Sensor Network</span>
     </div>
 
-    <nav class="nav" aria-label="Sections">
-      <a href="#live" data-view="live">Live</a>
-      <a href="#history" data-view="history">History</a>
-      <a href="#recordings" data-view="recordings">Recordings</a>
-      <a href="#control" data-view="control">Control</a>
-      <a href="#network" data-view="network">Wi-Fi</a>
-      <a href="#firmware" data-view="firmware">Firmware</a>
-      <a href="#console" data-view="console">Console</a>
-    </nav>
 
     <section class="devices" aria-labelledby="devHead">
-      <h2 id="devHead" class="rail-head">Instruments</h2>
+      <h2 id="devHead" class="rail-head">Devices</h2>
       <ul id="deviceList" class="device-list"></ul>
       <p id="deviceEmpty" class="rail-note">No instrument has reported yet. Power one up with the live link set (<code>mqtt</code> command).</p>
     </section>
 
     <div class="rail-foot">
       <span id="linkState" class="link-state">Connecting</span>
-      <span class="site-ver" title="Website version">site 20261211a</span>
+      <span class="site-ver" title="Website version">site 20261213d</span>
       <button class="btn btn-quiet" id="signOut" type="button">Sign out</button>
     </div>
   </aside>
 
   <main class="main">
     <header class="topbar">
-      <div class="topbar-id">
-        <h1 id="devName">No instrument selected</h1>
-        <p id="devMeta" class="meta"></p>
+      <div class="topbar-row">
+        <div class="dev-tile" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 17h3l2-7 3 10 3-14 2 11h3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <div class="topbar-id">
+          <h1 id="devName">No instrument selected</h1>
+          <p id="devMeta" class="meta"></p>
+        </div>
+        <div class="topbar-flags" id="devFlags"></div>
       </div>
-      <div class="topbar-flags" id="devFlags"></div>
+      <nav class="nav tabs" aria-label="Sections">
+        <a href="#live" data-view="live">Dashboard</a>
+        <a href="#history" data-view="history">History</a>
+        <a href="#recordings" data-view="recordings">Recordings</a>
+        <a href="#control" data-view="control">Control</a>
+        <a href="#network" data-view="network">Wi-Fi</a>
+        <a href="#firmware" data-view="firmware">Firmware</a>
+        <a href="#console" data-view="console">Console</a>
+      </nav>
     </header>
 
-    <!-- ---------- live ---------- -->
-    <section class="view" data-view="live" aria-label="Live">
-      <div class="readout-wrap">
-        <div class="readout">
-          <output id="rdValue" class="rd-value">—</output>
-          <span id="rdUnit" class="rd-unit"></span>
-          <p id="rdSub" class="rd-sub">Waiting for data</p>
-        </div>
-        <div class="ladder" id="ladder" aria-label="Measurement range"></div>
-      </div>
-
-      <dl class="facts" id="facts">
-        <div><dt>Sensor bias</dt><dd id="fBias">—</dd></div>
-        <div><dt>Va / VREF</dt><dd id="fVa">—</dd></div>
-        <div><dt>Resistance</dt><dd id="fRes">—</dd></div>
-        <div><dt>UV LED</dt><dd id="fLed">—</dd></div>
-        <div><dt>Averaging</dt><dd id="fAvg">—</dd></div>
-      </dl>
-
+    <!-- ---------- dashboard ---------- -->
+    <section class="view" data-view="live" aria-label="Dashboard">
       <p class="idle-note" id="idleNote" hidden>The instrument is idle. <a href="#control">Start a measurement</a> to see readings.</p>
-      <div class="chart-block">
-        <div class="chart-bar">
-          <div class="seg" role="group" aria-label="Plot">
-            <button type="button" class="seg-on" data-plot="i">Current</button>
-            <button type="button" data-plot="r">Resistance</button>
+      <div class="chips" id="devChips"></div>
+      <div class="dash">
+        <article class="w w-res">
+          <header class="w-h"><h3>Sensor resistance</h3><span class="w-tag" id="wLiveTag">live</span></header>
+          <div class="hero"><output id="fRes">—</output><span id="fResUnit"></span></div>
+          <p class="w-sub" id="fResSub">bias ÷ current</p>
+          <canvas id="resChart" class="chart chart-mini"></canvas>
+          <p class="w-foot" id="resChartNote">last 10 minutes</p>
+        </article>
+        <button type="button" class="w w-led" id="wLedTile" aria-pressed="false">
+          <span class="led-top"><span class="led-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg></span><span class="led-hint" id="wLedHint">tap to turn on</span></span>
+          <span class="led-txt"><b id="wLedTitle">UV LED off</b><span id="wLedSub">—</span><span id="wLedIrr"></span></span>
+        </button>
+        <article class="w w-sess">
+          <header class="w-h"><h3>Measurement</h3><span class="w-tag" id="wSessTag">—</span></header>
+          <div class="sess-ring">
+            <svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="42" class="ring-bg"/><circle cx="50" cy="50" r="42" class="ring-fg" id="wSessRing" stroke-dasharray="0 264"/></svg>
+            <div><div class="ring-big" id="wSessTime">—</div><div class="ring-sub" id="wSessText">—</div></div>
           </div>
-          <div class="seg" role="group" aria-label="Time window">
-            <button type="button" data-win="30">30 s</button>
-            <button type="button" class="seg-on" data-win="120">2 min</button>
-            <button type="button" data-win="600">10 min</button>
+          <dl class="sess-facts">
+            <dt>Run</dt><dd id="wRun">—</dd>
+            <dt>Repeats</dt><dd id="wRep">—</dd>
+            <dt>UV LED</dt><dd id="wLedPlan">—</dd>
+            <dt>Next run</dt><dd id="wNext">—</dd>
+          </dl>
+          <div class="row sess-btns"><button class="btn btn-primary" type="button" id="wSessStop">Stop</button><button class="btn" type="button" id="wSessStart">Start</button><a class="btn btn-soft" href="#control">Edit</a></div>
+        </article>
+        <article class="w w-cur">
+          <header class="w-h"><h3>Sensor current</h3></header>
+          <div class="readout">
+            <output id="rdValue" class="rd-value">—</output>
+            <span id="rdUnit" class="rd-unit"></span>
           </div>
-          <div class="seg" role="group" aria-label="Vertical scale">
-            <button type="button" class="seg-on" data-scale="auto" title="Follow the trace">Auto scale</button>
-            <button type="button" data-scale="zero" title="Always show 0">From 0</button>
-            <button type="button" data-scale="lock" title="Keep the current scale">Lock</button>
-          </div>
-          <span class="spacer"></span>
-          <button type="button" class="btn btn-quiet" id="chartPause">Pause</button>
-          <button type="button" class="btn btn-quiet" id="chartCsv">Save CSV</button>
-          <button type="button" class="btn btn-quiet" id="chartClear">Clear</button>
+          <p id="rdSub" class="w-sub">Waiting for data</p>
+        </article>
+
+        <article class="w w-ctl">
+          <header class="w-h"><h3 class="h-big">Controls</h3></header>
+          <div class="ctl-row"><div><b>UV LED</b><span id="cLedNote">—</span></div><label class="switch switch-led"><input type="checkbox" id="wLedSw"><span aria-hidden="true"></span><b class="sr">UV LED on or off</b></label></div>
+          <label class="ctl-slider"><span><span>LED current</span><span><b id="cLedVal">—</b> <i id="cLedIrr"></i></span></span><input type="range" id="cLedmA" min="0.5" max="22" step="0.5" value="10"></label>
+          <label class="ctl-slider"><span><span>Sensor bias</span><b id="cBiasVal">—</b></span><input type="range" id="cBias" min="0" max="4" step="0.005" value="1"></label>
+          <div class="ctl-row"><div><b>Auto-range</b><span id="cAutoNote">—</span></div><label class="switch"><input type="checkbox" id="cAuto"><span aria-hidden="true"></span><b class="sr">Auto-range on or off</b></label></div>
+          <p class="w-foot" id="irrNote">Irradiance is an estimate from the LED's datasheet (2 mW at 40 mA, 150° beam) on its axis, at the distance set on the Control page.</p>
+        </article>
+        <article class="w w-ev">
+          <header class="w-h"><h3 class="h-big">Events</h3><a class="w-link" href="#console">Console</a></header>
+          <ol class="ev-list" id="evList"><li class="ev-empty">Events appear here as they happen: runs starting and ending, the UV LED switching, Wi-Fi drops, restarts.</li></ol>
+        </article>
+
+        <h3 class="dash-h">Quick actions</h3>
+        <div class="quick">
+          <button type="button" class="qa" data-qa="test">Quick test<span>30 min, UV LED from minute 5 for 10 min</span></button>
+          <button type="button" class="qa" data-qa="rep">Every 4 hours<span>2 h runs, UV LED min 5–15, until stopped</span></button>
+          <button type="button" class="qa" data-qa="zero">Zero all ranges<span>about 30 s</span></button>
+          <a class="qa" href="#control">New measurement…<span>length, bias, LED, repeats</span></a>
         </div>
-        <canvas id="liveChart" class="chart" height="320"></canvas>
-        <p class="chart-note" id="chartNote"></p>
+
+        <article class="w w-chart">
+          <header class="w-h"><h3 class="h-big">Live</h3>
+            <div class="chart-bar">
+              <div class="seg" role="group" aria-label="Plot">
+                <button type="button" class="seg-on" data-plot="i">Current</button>
+                <button type="button" data-plot="r">Resistance</button>
+              </div>
+              <div class="seg" role="group" aria-label="Time window">
+                <button type="button" data-win="30">30 s</button>
+                <button type="button" class="seg-on" data-win="120">2 min</button>
+                <button type="button" data-win="600">10 min</button>
+              </div>
+              <div class="seg" role="group" aria-label="Vertical scale">
+                <button type="button" class="seg-on" data-scale="auto" title="Follow the trace">Auto</button>
+                <button type="button" data-scale="zero" title="Always show 0">From 0</button>
+                <button type="button" data-scale="lock" title="Keep the current scale">Lock</button>
+              </div>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-quiet" id="chartPause">Pause</button>
+              <button type="button" class="btn btn-quiet" id="chartCsv">Save CSV</button>
+              <button type="button" class="btn btn-quiet" id="chartClear">Clear</button>
+            </div>
+          </header>
+          <canvas id="liveChart" class="chart" height="320"></canvas>
+          <p class="chart-note" id="chartNote"></p>
+        </article>
+        <article class="w w-loc" id="locW">
+          <header class="w-h"><h3 class="h-big">Location</h3><span class="w-tag" id="locTag">—</span><a class="w-link" id="locLink" href="#" target="_blank" rel="noopener" hidden>Open map</a></header>
+          <div class="map" id="mapBox"><p class="map-empty" id="mapEmpty">No position yet. With a GPS antenna on the board the position appears once satellites are found (rarely indoors). A bench can be given a fixed position on the Control page.</p></div>
+          <p class="w-foot" id="locNote"></p>
+        </article>
+        <article class="w w-det">
+          <header class="w-h"><h3 class="h-big">Details</h3></header>
+          <dl class="det" id="facts">
+            <dt>Sensor bias</dt><dd id="fBias">—</dd>
+            <dt>Va / VREF</dt><dd id="fVa">—</dd>
+            <dt>UV LED</dt><dd id="fLed">—</dd>
+            <dt>Averaging</dt><dd id="fAvg">—</dd>
+            <dt>Wi-Fi</dt><dd id="wWifi">—</dd>
+          </dl>
+          <div class="ladder" id="ladder" aria-label="Measurement range"></div>
+        </article>
+
+        <article class="w w-runs">
+          <header class="w-h"><h3 class="h-big">Recent runs</h3><a class="w-link" href="#recordings">All recordings</a></header>
+          <div class="table-wrap"><table class="runs-table">
+            <thead><tr><th>Started</th><th>Length</th><th>Bias</th><th>UV LED</th><th>Location</th><th class="num">τ</th><th class="num">Rate vs ref.</th><th>Status</th><th></th></tr></thead>
+            <tbody id="runRows"><tr><td colspan="9" class="muted">No recordings yet.</td></tr></tbody>
+          </table></div>
+        </article>
+        <article class="w w-chart" id="latestW">
+          <header class="w-h"><h3>Latest recording</h3><span class="w-tag" id="latestTag"></span>
+            <div class="chart-bar">
+              <div class="seg" role="group" aria-label="Latest recording plot">
+                <button type="button" class="seg-on" data-lplot="r">Resistance</button>
+                <button type="button" data-lplot="i">Current</button>
+              </div>
+              <span class="spacer"></span>
+              <a class="w-link" href="#recordings">All recordings</a>
+            </div>
+          </header>
+          <canvas id="latestChart" class="chart"></canvas>
+          <p class="chart-note" id="latestNote">Looking for recordings…</p>
+        </article>
       </div>
     </section>
 
@@ -184,6 +268,36 @@
           <button class="btn btn-quiet" type="button" id="recDelAll">Delete all finished</button>
         </div>
       </div>
+      <details class="panel-details" id="archPanel">
+        <summary>Cloud archive (GitHub)</summary>
+        <form class="form form-inline" id="archForm" autocomplete="off">
+          <label class="field"><span>Archive repository</span><input id="archRepo" placeholder="yourname/uvchem-data" spellcheck="false" autocapitalize="none" autocorrect="off"></label>
+          <label class="field"><span>Read-only access token</span><input id="archToken" type="password" placeholder="github_pat_…" spellcheck="false" autocapitalize="none"></label>
+          <button class="btn btn-primary" type="submit">Save</button>
+          <button class="btn btn-quiet" type="button" id="archForget">Forget</button>
+        </form>
+        <p class="hint" id="archNote">The hourly cloud job copies every recording into this private repository, so they are available in any browser, even while the instrument is offline. The token is stored in this browser only.</p>
+      </details>
+      <article class="w w-chart" id="recView" hidden>
+        <header class="w-h"><h3 id="recViewTitle">Recording</h3>
+          <div class="chart-bar">
+            <div class="seg" role="group" aria-label="Recording plot">
+              <button type="button" class="seg-on" data-rplot="r">Resistance</button>
+              <button type="button" data-rplot="i">Current</button>
+            </div>
+            <span class="spacer"></span>
+            <button type="button" class="btn btn-quiet" id="recViewCsv">Download CSV</button>
+            <button type="button" class="btn btn-quiet" id="recViewClose">Close</button>
+          </div>
+        </header>
+        <canvas id="recChart" class="chart"></canvas>
+        <p class="chart-note" id="recViewNote"></p>
+        <section class="fit-box" id="fitBox" aria-label="Curve matching">
+          <h4>Curve matching</h4>
+          <p class="hint" id="fitNote">Results appear after the hourly cloud job has processed this recording.</p>
+          <div class="fit-table-wrap"><table class="fit-table" id="fitTable" hidden></table></div>
+        </section>
+      </article>
       <div class="rec-dl" id="recDl" hidden>
         <p id="recDlText">—</p>
         <div class="progress"><div id="recDlBar"></div></div>
@@ -195,12 +309,25 @@
           <tbody id="recRows"><tr><td colspan="6" class="rec-empty">Open this page while the instrument is online to see its recordings.</td></tr></tbody>
         </table>
       </div>
-      <p class="hint">Every measurement is recorded on the instrument's own flash memory at full rate (every sample, about 20 a second), whatever the Wi-Fi is doing, and survives power cuts. About 14 hours fit; when space runs low the oldest recording is deleted. A download goes through the cloud link and takes roughly 30 seconds per hour of recording.</p>
+      <p class="hint">Every measurement is recorded on the instrument's own flash memory at full rate (every sample, about 20 a second), whatever the Wi-Fi is doing, and survives power cuts. About 14 hours fit; when space runs low the oldest recording is deleted. A download goes through the cloud link and takes roughly 30 seconds per hour of recording. While this site is open and the instrument is online, a copy of each recording is also kept in this browser, so past recordings stay available here while the instrument is offline (each browser keeps its own copies).</p>
     </section>
 
     <!-- ---------- control ---------- -->
     <section class="view" data-view="control" aria-label="Control" hidden>
       <div class="ctl-grid">
+        <section class="ctl ctl-wide" id="refPanel">
+          <h2>Reference curve</h2>
+          <p class="ctl-state" id="refState">—</p>
+          <canvas id="refChart" class="chart chart-sm"></canvas>
+          <form class="form form-inline" id="refForm">
+            <label class="field"><span>New reference (CSV: seconds since UV on, value)</span><input type="file" id="refFile" accept=".csv,.txt,text/csv"></label>
+            <label class="field"><span>Name</span><input id="refName" placeholder="e.g. generic NO2 response" maxlength="46"></label>
+            <button class="btn btn-primary" type="submit" id="refSend">Store on the instrument</button>
+            <button class="btn btn-quiet" type="button" id="refLoad">Show the stored curve</button>
+          </form>
+          <p class="hint">The cloud job matches every UV exposure against this curve. A new upload replaces it as the next version; earlier results keep the version they were matched with. The curve is kept on the instrument and in your private archive only.</p>
+        </section>
+
         <section class="ctl ctl-wide ctl-sess">
           <h2>Measurement</h2>
           <p class="ctl-state" id="cSessState">—</p>
@@ -226,6 +353,11 @@
             <label class="field field-num sess-led" hidden><span>LED current (mA)</span><input id="sessLedmA" type="number" min="0.1" max="40" step="0.1" inputmode="decimal"></label>
             <label class="field field-num sess-led" hidden><span>Turn on after (min)</span><input id="sessLedAt" type="number" min="0" max="599" step="1" placeholder="0 = at start"></label>
             <label class="field field-num sess-led" hidden><span>Keep on for (min)</span><input id="sessLedFor" type="number" min="0" max="600" step="1" placeholder="0 = to the end"></label>
+            <label class="field"><span>Repeat</span>
+              <select id="sessRep"><option value="0" selected>Once</option><option value="60">Every hour</option><option value="120">Every 2 h</option><option value="240">Every 4 h</option><option value="360">Every 6 h</option><option value="480">Every 8 h</option><option value="720">Every 12 h</option><option value="1440">Every day</option><option value="custom">Custom…</option></select>
+            </label>
+            <label class="field field-num sess-rep-c" hidden><span>Every (min)</span><input id="sessRepMin" type="number" min="2" max="10080" step="1"></label>
+            <label class="field field-num sess-rep" hidden><span>Number of runs</span><input id="sessRuns" type="number" min="0" max="1000" step="1" placeholder="0 = until stopped"></label>
             <label class="check"><input type="checkbox" id="sessZero" checked> Zero all ranges first (about 30 s)</label>
             <button class="btn btn-primary" type="submit" id="sessStartBtn">Start measurement</button>
             <button class="btn" type="button" id="sessStopBtn" data-cmd="stop" data-confirm="Stop the measurement? The instrument goes idle: no readings, no history uploads, UV LED off.">Stop</button>
@@ -260,6 +392,28 @@
             <button class="btn" type="button" data-cmd="led0">Turn off</button>
           </div>
           <p class="hint">270–275 nm. Do not look at the LED while it is on. The current is held constant; the LED's voltage follows from it.</p>
+          <form class="form form-inline" id="irrForm">
+            <label class="field field-num"><span>LED to sensor (mm)</span><input id="irrDist" type="number" min="1" max="500" step="0.5" inputmode="decimal"></label>
+            <label class="field field-num"><span>LED output at 40 mA (mW)</span><input id="irrFlux" type="number" min="0.01" max="100" step="0.01" inputmode="decimal"></label>
+            <button class="btn" type="submit">Save</button>
+          </form>
+          <p class="hint" id="irrHint">Used for the irradiance estimate shown with the LED current. Typical output is 2 mW at 40 mA (datasheet); replace it with a radiometer measurement if you have one. Kept in this browser.</p>
+        </section>
+
+        <section class="ctl">
+          <h2>Location</h2>
+          <p class="ctl-state" id="cLocState">—</p>
+          <div class="ctl-row gps-row"><div><b>GPS receiver</b><span id="cGpsNote">off: no extra power used</span></div><label class="switch"><input type="checkbox" id="cGps"><span aria-hidden="true"></span><b class="sr">GPS receiver on or off</b></label></div>
+          <form class="form form-inline" id="locForm">
+            <label class="field field-num"><span>Latitude</span><input id="locLat" type="number" step="0.000001" min="-90" max="90" inputmode="decimal" placeholder="49.2606"></label>
+            <label class="field field-num"><span>Longitude</span><input id="locLon" type="number" step="0.000001" min="-180" max="180" inputmode="decimal" placeholder="-123.2460"></label>
+            <button class="btn btn-primary" type="submit">Set fixed position</button>
+          </form>
+          <div class="row">
+            <button class="btn" type="button" id="locHere">Use this device's location</button>
+            <button class="btn btn-quiet" type="button" data-cmd="gps clear">Clear fixed position</button>
+          </div>
+          <p class="hint">GPS is off by default. Switched on, it powers the modem's receiver (roughly 30–70 mA more) and needs an active antenna on the GPS connector, usually near a window. A fixed position needs no GPS: it is used whenever there is no satellite fix, and is written into every recording.</p>
         </section>
 
 
@@ -382,6 +536,78 @@
           <input id="cmdIn" placeholder="Type a command, e.g. s, b0.25, wifi, ota" autocomplete="off" spellcheck="false">
           <button class="btn btn-primary" type="submit">Send</button>
         </form>
+        <details class="panel-details cmd-ref" open>
+          <summary>All commands</summary>
+          <p class="hint">Typed here, in the Arduino Serial Monitor (115200 baud) or over Bluetooth, they all do the same. Click a command to put it in the box. <code>&lt;…&gt;</code> is a value you fill in; <code>|</code> separates the parts.</p>
+          <table class="cmd-table">
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Measurement</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="start &lt;min&gt;"><code>start &lt;min&gt;</code></button></td><td>Start a measurement for 1–600 min (0 = until stopped). Options: <code>bias=&lt;V&gt;</code> <code>led=&lt;mA&gt;</code> or <code>led=off</code>, <code>ledat=&lt;min&gt;</code> <code>ledfor=&lt;min&gt;</code>, <code>nozero</code>. <code>every=&lt;min&gt;</code> repeats it (each run starts that long after the previous one started), <code>runs=&lt;n&gt;</code> limits the number of runs (0 = until stopped). Example: <code>start 120 bias=1 led=10 ledat=10 ledfor=30 every=240 runs=6</code></td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="start"><code>start</code></button></td><td>Start again with the last length</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="stop"><code>stop</code></button></td><td>Stop the measurement and cancel any repeats; the instrument goes idle</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="session"><code>session</code></button></td><td>Is a measurement running, and how long is left</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="s"><code>s</code></button></td><td>Full status: ranges, calibration, LED, network</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="r0 … r3"><code>r0 … r3</code></button></td><td>Fix the range (0 = most sensitive, 1 GΩ); turns auto-range off</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="m1 / m0"><code>m1 / m0</code></button></td><td>Auto-range on / off</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="n&lt;1–64&gt;"><code>n&lt;1–64&gt;</code></button></td><td>Average over n readings (n10 = 0.5 s)</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="a1 / a0"><code>a1 / a0</code></button></td><td>Acquisition on / off within a measurement</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Zero and calibration</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="Z"><code>Z</code></button></td><td>Zero all ranges (input relay opens, about 30 s)</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="z"><code>z</code></button></td><td>Zero the present range</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="c&lt;pA&gt;"><code>c&lt;pA&gt;</code></button></td><td>Gain calibration against a known current, e.g. <code>c100500</code></td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="u / k"><code>u / k</code></button></td><td>Clear the zero offsets / the gain factors</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="w / x"><code>w / x</code></button></td><td>Save the calibration / erase it</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Bias</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="b&lt;V&gt;"><code>b&lt;V&gt;</code></button></td><td>Set the sensor bias, e.g. <code>b1.0</code></td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="b"><code>b</code></button></td><td>Bias target, DAC setting, offset</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="bn / bn clear"><code>bn / bn clear</code></button></td><td>Null the bias offset (finds zero current, ~25 s) / forget it</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="v"><code>v</code></button></td><td>Measure Va now</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="v&lt;V&gt;"><code>v&lt;V&gt;</code></button></td><td>Trim Va to your meter reading, e.g. <code>v2.614</code> (during a measurement)</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">UV LED</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="led &lt;mA&gt;"><code>led &lt;mA&gt;</code></button></td><td>Set the LED current and switch it on</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="led1 / led0"><code>led1 / led0</code></button></td><td>LED on (at the saved current) / off; also <code>led on</code>, <code>led off</code></td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="led"><code>led</code></button></td><td>LED state</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="ledcal &lt;mA&gt;"><code>ledcal &lt;mA&gt;</code></button></td><td>Calibrate the LED current against a measured value</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Recordings and time</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="rec"><code>rec</code></button></td><td>Recording state, free flash space, number of recordings</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="rec list"><code>rec list</code></button></td><td>List recordings (the website shows them)</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="rec get &lt;id&gt; [offset]"><code>rec get &lt;id&gt; [offset]</code></button></td><td>Send a recording over the live link</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="rec cancel"><code>rec cancel</code></button></td><td>Stop a recording download</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="rec del &lt;id&gt; / rec delall"><code>rec del &lt;id&gt; / rec delall</code></button></td><td>Delete one / all finished recordings on the instrument</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="rec on / rec off"><code>rec on / rec off</code></button></td><td>Flash recording on / off</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="time &lt;epoch ms&gt;"><code>time &lt;epoch ms&gt;</code></button></td><td>Set the clock (the website does this by itself)</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Wi-Fi</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi"><code>wifi</code></button></td><td>Saved networks and the one in use</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi scan"><code>wifi scan</code></button></td><td>Networks in range</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi add &lt;name&gt;|&lt;password&gt;"><code>wifi add &lt;name&gt;|&lt;password&gt;</code></button></td><td>Save a network</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi eap &lt;name&gt;|&lt;user&gt;|&lt;password&gt;[|&lt;id&gt;]"><code>wifi eap &lt;name&gt;|&lt;user&gt;|&lt;password&gt;[|&lt;id&gt;]</code></button></td><td>Save a university (WPA2-Enterprise) network, e.g. eduroam</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi use &lt;name&gt;"><code>wifi use &lt;name&gt;</code></button></td><td>Switch to a saved network</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi del &lt;name&gt;"><code>wifi del &lt;name&gt;</code></button></td><td>Forget a network</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="wifi tx &lt;dBm&gt;"><code>wifi tx &lt;dBm&gt;</code></button></td><td>Transmit power (default 13, up to 19.5)</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="net"><code>net</code></button></td><td>Signal, uptime, restart reason, drops, uploads, memory</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="setup / setup off"><code>setup / setup off</code></button></td><td>Open / close the setup hotspot (also: hold BOOT 3 s)</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Cloud and history</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="mqtt"><code>mqtt</code></button></td><td>Live link state</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="mqtt &lt;host&gt;|&lt;user&gt;|&lt;password&gt;"><code>mqtt &lt;host&gt;|&lt;user&gt;|&lt;password&gt;</code></button></td><td>Set the broker</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="mqtt on / mqtt off"><code>mqtt on / mqtt off</code></button></td><td>Live link on / off</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="tskey &lt;key&gt; / tskey off"><code>tskey &lt;key&gt; / tskey off</code></button></td><td>ThingSpeak write key / stop history uploads</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="tschan &lt;id&gt;"><code>tschan &lt;id&gt;</code></button></td><td>ThingSpeak channel ID (for uploads made while offline)</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="upload &lt;s&gt;"><code>upload &lt;s&gt;</code></button></td><td>History upload interval (15 s minimum; default 20)</td></tr>
+            <tr class="cmd-sec"><th colspan="2">Position</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="gps"><code>gps</code></button></td><td>GPS status and the position in use</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="gps set &lt;lat&gt;,&lt;lon&gt;"><code>gps set &lt;lat&gt;,&lt;lon&gt;</code></button></td><td>Give the bench a fixed position (used whenever there is no satellite fix). Example: <code>gps set 49.2606,-123.2460</code></td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="gps clear"><code>gps clear</code></button></td><td>Forget the fixed position</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="gps on"><code>gps on</code> / <code>gps off</code></button></td><td>Switch the GPS receiver on or off (saved; off by default; on adds roughly 30–70 mA)</td></tr>
+            <tr class="cmd-sec"><th colspan="2" scope="colgroup">Firmware and power</th></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="ota / ota check"><code>ota / ota check</code></button></td><td>Update state / look for an update</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="ota install [force]"><code>ota install [force]</code></button></td><td>Install the update (force = even if not newer)</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="ota rollback"><code>ota rollback</code></button></td><td>Go back to the previous firmware</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="ota url &lt;url&gt;"><code>ota url &lt;url&gt;</code></button></td><td>Where updates are published</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="idleclk 80 / idleclk 240"><code>idleclk 80 / idleclk 240</code></button></td><td>Slow the processor while idle / keep it at full speed</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="ble on / off / auto"><code>ble on / off / auto</code></button></td><td>Bluetooth (auto = off when a university network is saved); restart after</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="reboot"><code>reboot</code></button></td><td>Restart the instrument</td></tr>
+            <tr><td><button type="button" class="cmd-ins" data-cmdins="state"><code>state</code></button></td><td>Send the full state to the website</td></tr>
+          </table>
+        </details>
       </div>
     </section>
   </main>
@@ -406,8 +632,8 @@
   </symbol>
 </svg>
 
-<script src="config.js?v=20261211a"></script>
+<script src="config.js?v=20261213d"></script>
 <script src="vendor/mqtt.min.js"></script>
-<script src="assets/app.js?v=20261211a"></script>
+<script src="assets/app.js?v=20261213d"></script>
 </body>
 </html>
