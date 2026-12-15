@@ -1,8 +1,8 @@
 {
-  "version": "10.0.0",
+  "version": "10.6.1",
   "url": "https://IdaraN.github.io/uvchem/firmware/uvchem-10.6.1.bin",
-  "sha256": "",
-  "size": 0,
-  "notes": "First cloud release: live control, multiple Wi-Fi networks, remote updates, bias null.",
+  "sha256": "82288937881d610bc287ba44873564a114a22502cf24edf9550f656ba412f42e",
+  "size": 1744192,
+  "notes": "Auto-reconnect, 2-byte recordings, repeats, GPS off by default",
   "base_url": "https://IdaraN.github.io/uvchem/firmware/"
 }
